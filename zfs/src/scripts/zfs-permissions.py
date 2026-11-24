@@ -592,7 +592,7 @@ def _dns_domain():
         try:
             box["name"] = socket.gethostbyname_ex(host)[0]
         except OSError:
-            pass
+            pass  # résolution DNS indisponible : repli sur le nom d'hôte ou localdomain
     t = threading.Thread(target=lookup, daemon=True)
     t.start()
     t.join(1.5)
@@ -633,7 +633,7 @@ def idmap_info():
                     elif section == "mapping" and k == "nobody-group" and v:
                         nobody_group = v
     except OSError:
-        pass
+        pass  # /etc/idmapd.conf absent ou illisible : repli sur le domaine DNS
     if not domain:
         domain, source = _dns_domain()
     disable = None
@@ -641,7 +641,7 @@ def idmap_info():
         with open("/sys/module/nfsd/parameters/nfs4_disable_idmapping") as f:
             disable = f.read().strip().upper().startswith("Y")
     except OSError:
-        pass
+        pass  # module noyau nfsd non chargé : nfs4_disable_idmapping reste None
     info = {"domain": domain, "domain_source": source, "disable_idmapping": disable,
             "nfsd_loaded": disable is not None, "nobody_user": nobody_user, "nobody_group": nobody_group}
     _idmap_cache["info"] = info
@@ -1262,7 +1262,7 @@ class Target:
                 self.zfs_devs.add(s.st_dev)
                 self.mount_roots.add((s.st_dev, s.st_ino))
             except OSError:
-                pass
+                pass  # point de montage inaccessible lors de l'inventaire initial
 
     def open(self):
         self.fd, self.st = open_nofollow(self.path)
@@ -1483,7 +1483,7 @@ def list_backups(_params):
                 if meta.get("format") == 2:
                     out.append(meta)
             except (OSError, ValueError):
-                pass
+                pass  # métadonnées de sauvegarde illisibles ou JSON corrompu ignorés dans la liste
     return {"backups": out}
 
 
@@ -1535,7 +1535,7 @@ def describe(path, st=None):
             finally:
                 os.close(fd)
         except OSError:
-            pass
+            pass  # drapeaux chattr non supportés sur ce système de fichiers
     info["immutable"] = bool(flags and flags & FS_IMMUTABLE_FL)
     info["append_only"] = bool(flags and flags & FS_APPEND_FL)
     return info
@@ -1602,9 +1602,9 @@ def cmd_inspect(params):
                         child["nfs4_deny"] = sum(1 for a in cv if a["type"] == NFS4_ACE_DENY)
                     children.append(child)
                 except (OSError, PermError):
-                    pass
+                    pass  # entrée enfant disparue ou illisible pendant le scan : ignorée
         except OSError:
-            pass
+            pass  # dossier racine illisible pour scandir : la liste enfants reste vide
     warnings = []
     acltype = norm_prop("acltype", props.get("acltype", {}).get("value"))
     xattr = props.get("xattr", {}).get("value")
@@ -2687,7 +2687,7 @@ def read_exports():
             with open(f, errors="surrogateescape") as fh:
                 out += parse_exports_text(fh.read(), f)
         except OSError:
-            pass
+            pass  # fichier exports illisible ou disparu pendant la lecture
     return out
 
 

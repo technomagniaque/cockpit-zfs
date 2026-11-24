@@ -47,9 +47,8 @@ export async function createEncryptedDataset(fileSystemData : Dataset&DatasetCre
 			keyformat: 'keyformat=passphrase',
 			keylocation: 'keylocation=prompt',
 			path : (fileSystemData.parent + '/' + fileSystemData.name),
-			passphrase : passphrase!,
 		}
-		const state = useSpawn(['/usr/bin/env', 'python3', '-c', create_encrypted_dataset_script, args.cmd, args.atime, args.case, args.compress, args.dedup, args.dnode, args.xattr, args.record, args.quota, args.readonly, args.encryption, args.keyformat, args.keylocation, args.path, args.passphrase], { superuser: 'try'});
+		const state = useSpawn(['/usr/bin/env', 'python3', '-c', create_encrypted_dataset_script, args.cmd, args.atime, args.case, args.compress, args.dedup, args.dnode, args.xattr, args.record, args.quota, args.readonly, args.encryption, args.keyformat, args.keylocation, args.path], { superuser: 'try', environ: [`ZFS_PASSPHRASE=${passphrase!}`] });
 
 		const output = await state.promise();
 		// console.log(output)
@@ -64,7 +63,7 @@ export async function createEncryptedDataset(fileSystemData : Dataset&DatasetCre
 
 export async function changePassphrase(fileSystemName : string, newPassphrase : string) {
 	try {
-		const state = useSpawn(['/usr/bin/env', 'python3', '-c', change_passphrase_script, fileSystemName, newPassphrase], { superuser: 'try'});
+		const state = useSpawn(['/usr/bin/env', 'python3', '-c', change_passphrase_script, fileSystemName], { superuser: 'try', environ: [`ZFS_PASSPHRASE=${newPassphrase}`] });
 		const output = await state.promise();
 		// console.log(output);
 
@@ -78,7 +77,7 @@ export async function changePassphrase(fileSystemName : string, newPassphrase : 
 
 export async function isPassphraseValid(fileSystemName : string, passphrase : string) {
 	try {
-		const state = useSpawn(['/usr/bin/env', 'python3', '-c', validate_passphrase_script, fileSystemName, passphrase], { superuser: 'try'});
+		const state = useSpawn(['/usr/bin/env', 'python3', '-c', validate_passphrase_script, fileSystemName], { superuser: 'try', environ: [`ZFS_PASSPHRASE=${passphrase}`] });
 		const output = await state.promise();
 		// console.log(`fileSystemName: ${fileSystemName}, pass: ${passphrase}, function call output: ${output.stdout}`);
 
@@ -266,7 +265,7 @@ export async function lockFileSystem(fileSystemData: ZFSFileSystemInfo) {
 
 export async function unlockFileSystem(fileSystemData: ZFSFileSystemInfo, passphrase : string) {
 	try {
-		const state = useSpawn(['/usr/bin/env', 'python3', '-c', unlock_dataset_script, fileSystemData.name, passphrase], { superuser: 'try'});
+		const state = useSpawn(['/usr/bin/env', 'python3', '-c', unlock_dataset_script, fileSystemData.name], { superuser: 'try', environ: [`ZFS_PASSPHRASE=${passphrase}`] });
 		const output = await state.promise();
 		// console.log(output);
 		return output.stdout;

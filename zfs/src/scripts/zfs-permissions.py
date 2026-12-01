@@ -2954,8 +2954,9 @@ def _list_datasets(dataset):
         rows.append({"name": parts[0], "mountpoint": parts[1], "mounted": parts[2] == "yes",
                      "sharenfs": parts[3], "acltype": norm_prop("acltype", parts[4]), "xattr": parts[5],
                      "guid": parts[6]})
+    # sources obligatoires : sans elles, un enfant à valeur locale serait compté comme héritier
     _c, out, _e = run(["zfs", "get", "-H", "-p", "-r", "-t", "filesystem", "-o", "name,value,source",
-                       "sharenfs", "--", dataset], check=False)
+                       "sharenfs", "--", dataset])
     src = {}
     for line in out.splitlines():
         parts = line.split("\t")
@@ -3440,8 +3441,12 @@ def _parent_sharenfs(dataset):
     if "/" not in dataset:
         return "off"
     parent = dataset.rsplit("/", 1)[0]
-    _c, out, _e = run(["zfs", "get", "-H", "-o", "value", "sharenfs", "--", parent], check=False)
-    return out.strip() or "off"
+    # erreur remontée : un « off » inventé sauterait la vérification des datasets système et l'aperçu
+    _c, out, _e = run(["zfs", "get", "-H", "-o", "value", "sharenfs", "--", parent])
+    value = out.strip()
+    if not value:
+        raise PermError("sharenfs du parent %s illisible (réponse vide de zfs get)" % parent)
+    return value
 
 
 def cmd_nfs_sharenfs(params):

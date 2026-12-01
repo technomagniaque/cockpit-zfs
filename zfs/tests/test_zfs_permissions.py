@@ -1243,6 +1243,15 @@ class NfsDatasetsTest(unittest.TestCase):
         d = self.call("nfs-generate", dataset="tank/data", clients=["*"], options="rw,fsid=3")
         self.assertFalse(d["ok"])
 
+    def test_sharenfs_parent_illisible_est_une_erreur(self):
+        real = ZP.run
+        ZP.run = lambda cmd, check=True: (0, "", "")
+        try:
+            with self.assertRaises(ZP.PermError):
+                ZP._parent_sharenfs("tank/data/child")
+        finally:
+            ZP.run = real
+
     def test_edition_sharenfs(self):
         d = self.ok("nfs-sharenfs", dataset="tank/data/child", value="rw=@10.0.0.0/24,crossmnt")
         self.assertTrue(d["dry_run"])

@@ -189,6 +189,29 @@ class PermissionsTest(unittest.TestCase):
         self.assertIn("user:nobody:r--", self.acl("b/f2"))
         self.assertEqual(self.mode("b/f2") & 0o007, 0)
 
+    def test_reapplication_sans_changement(self):
+        # 2e passage identique : 0 changement annoncé, aucune entrée de sauvegarde
+        ref = os.path.join(self.tmp, "ref")
+        os.makedirs(ref)
+        os.chmod(ref, 0o750)
+        subprocess.run(["setfacl", "-m", "u:nobody:r-x", ref], check=True)
+        subprocess.run(["setfacl", "-d", "-m", "g:root:rwx,u::rwx,g::r-x,o::---", self.root], check=True)
+        cases = [
+            dict(method="acl-template", owner_perms="rwx", group_perms="rwx", other_perms="---",
+                 entries=[{"tag": "user", "qualifier": "nobody", "perms": "r-x"}], inherit=True, setgid_dirs=True),
+            dict(method="inherit-parent"),
+            dict(method="mirror-reference", reference_dir=ref, copy_owner=False),
+        ]
+        for c in cases:
+            os.chmod(self.p("a/f1"), 0o666)   # écart volontaire : chaque méthode a au moins un objet à corriger
+            first = self.ok("reset", path=self.root, dry_run=False, backup=False, **c)
+            self.assertGreater(first["count"], 0, c["method"])
+            self.assertIn(self.p("a/f1"), [s["path"] for s in first["sample"]], c["method"])
+            again = self.ok("reset", path=self.root, dry_run=True, **c)
+            self.assertEqual(again["count"], 0, (c["method"], again["sample"]))
+            b = self.ok("reset", path=self.root, dry_run=False, backup=True, **c)
+            self.assertIsNone(b["backup"], c["method"])   # sauvegarde vide retirée
+
     def test_backup_and_restore(self):
         os.chmod(self.p("a/f1"), 0o640)
         d = self.ok("reset", method="unix-mode", path=self.root, file_mode="0600", dry_run=False, backup=True,
@@ -333,7 +356,10 @@ class PermissionsTest(unittest.TestCase):
             pass
         os.chmod(self.p("x/shadow"), 0o666)
         os.chown(self.p("x/shadow"), 1234, 1234)
+        # objet réellement modifié : seuls les objets modifiés sont sauvegardés
+        os.setxattr(self.p("x/shadow"), "security.NTACL", b"\x01")
         d = self.ok("reset", method="clear-ntacl", path=self.root, dry_run=False, backup=True)
+        self.assertEqual(d["backup"]["entries"], 1)
         before = self._victim_state(victim)
         self._swap_dir_for_link("x", out)
         r = self.ok("reset", method="from-backup", path=self.root, backup_id=d["backup"]["id"], dry_run=False)
@@ -525,7 +551,13 @@ class PermissionsTest(unittest.TestCase):
         self.assertFalse(d["ok"])
 
     def test_backup_ids_unique(self):
-        ids = {self.ok("reset", method="clear-ntacl", path=self.root, dry_run=False, backup=True)["backup"]["id"] for _ in range(3)}
+        ids = set()
+        for _ in range(3):
+            # un objet à modifier à chaque passage : une sauvegarde sans objet modifié est retirée
+            os.setxattr(self.p("a/f1"), "security.NTACL", b"\x01")
+            d = self.ok("reset", method="clear-ntacl", path=self.root, dry_run=False, backup=True)
+            self.assertEqual(d["backup"]["entries"], 1)
+            ids.add(d["backup"]["id"])
         self.assertEqual(len(ids), 3)
 
     def test_apply_state_remet_immutable_si_echec(self):

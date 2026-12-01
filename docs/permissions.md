@@ -12,7 +12,7 @@ Gestion avancée des permissions sur les datasets ZFS montés, pilotée par
 | Audit | Parcours complet : inscriptibles par tous, UID/GID orphelins, dossiers sans setgid, ACL ignorées, ACL NT, immutable, setuid, histogrammes |
 | Délégation zfs allow | Lecture / ajout / retrait de `zfs allow` (utilisateur, groupe, everyone, créateur, ensembles `@nom`, portée locale / descendants) |
 | NFS (v3 + v4.1) | Compatibilité NFSv3 **et** NFSv4.1 de chaque dataset (exports explicites des enfants, fsid, doublons sharenfs / exports, acltype, limite nfsacl), générateur d'exports / sharenfs, édition de sharenfs |
-| Sauvegardes | État de chaque objet (propriétaire, mode, ACL brutes, ACL NT, DOSATTRIB, immutable) enregistré juste avant sa modification, dans `/var/lib/cockpit-zfs/permission-backups` |
+| Sauvegardes | État de chaque objet **réellement modifié** (propriétaire, mode, ACL brutes, ACL NT, DOSATTRIB, immutable) enregistré juste avant sa modification, dans `/var/lib/cockpit-zfs/permission-backups` ; les objets déjà conformes ne sont ni réécrits ni sauvegardés, une opération sans changement ne laisse pas de sauvegarde |
 | Préréglages | `posixacl-smb`, `noacl-unix`, `macos-smb`, `nfsv4` avec plan des `zfs set` |
 
 ## Méthodes de réinitialisation

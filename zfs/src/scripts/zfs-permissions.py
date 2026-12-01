@@ -1537,12 +1537,12 @@ class Backup:
         return self.meta
 
 
-def abort_backup(backup):
-    """Ferme la sauvegarde après une erreur ou une interruption. Elle est gardée (restaurable) dès
-    qu'elle contient un objet ; une sauvegarde vide est retirée."""
+def close_backup(backup, interrupted=False):
+    """Ferme la sauvegarde (fin normale, erreur ou interruption). Elle est gardée (restaurable) dès
+    qu'elle contient un objet ; une sauvegarde vide (aucun objet modifié) est retirée."""
     if backup is None:
         return None
-    meta = backup.close(interrupted=True)
+    meta = backup.close(interrupted=interrupted)
     if meta["entries"] == 0:
         for suffix in (".perm.jsonl.gz", ".json"):
             try:
@@ -1551,6 +1551,10 @@ def abort_backup(backup):
                 pass
         return None
     return meta
+
+
+def abort_backup(backup):
+    return close_backup(backup, interrupted=True)
 
 
 def list_backups(_params):
@@ -1896,8 +1900,15 @@ class Plan:
         self.commands = []
         self.errors = []
         self.error_count = 0
+        self.backup = None    # fixés par drive() pour l'objet en cours
+        self.entry = None
 
     def note(self, path, what):
+        """Annonce un changement. Chaque méthode l'appelle AVANT d'écrire : c'est ici que l'état de
+        l'objet est sauvegardé, une seule fois, et seulement s'il va vraiment changer."""
+        if self.backup is not None and self.entry is not None and not self.dry_run:
+            self.backup.record(self.entry)
+            self.entry = None
         self.count += 1
         if len(self.sample) < SAMPLE_LIMIT:
             self.sample.append({"path": path, "change": what})
@@ -1932,6 +1943,13 @@ def owner_change_desc(st, uid, gid):
         (uid_name(uid) or uid) if uid != -1 else "=", (gid_name(gid) or gid) if gid != -1 else "=")
 
 
+def acl_state_equal(e, acl, dacl):
+    """L'objet a déjà exactement cette ACL d'accès (et cette ACL par défaut pour un dossier) ?"""
+    if sorted(read_access(e.fd, e.st)) != sorted(acl):
+        return False
+    return not e.is_dir or sorted(read_default(e.fd)) == sorted(dacl or [])
+
+
 def chown_keep_setid(fd, st, uid, gid):
     """fchown puis réapplique setuid / setgid que le noyau retire au chown."""
     if (uid == -1 or st.st_uid == uid) and (gid == -1 or st.st_gid == gid):
@@ -1945,17 +1963,22 @@ def chown_keep_setid(fd, st, uid, gid):
 
 
 def drive(target, params, plan, backup, fn):
-    """Parcourt la cible et applique fn(entry) ; la sauvegarde de chaque objet
-    est écrite avant sa modification."""
-    for e in walk(target, params, errors=plan.error):
-        try:
-            if backup is not None:
-                backup.record(e)
-            fn(e)
-        except PermError as err:
-            plan.error(e.path, err)
-        except OSError as err:
-            plan.error(e.path, err)
+    """Parcourt la cible et applique fn(entry) ; l'état d'un objet est sauvegardé par plan.note(),
+    juste avant sa modification (les objets déjà conformes ne sont ni modifiés ni sauvegardés)."""
+    plan.backup = backup
+    try:
+        for e in walk(target, params, errors=plan.error):
+            plan.entry = e
+            try:
+                fn(e)
+            except PermError as err:
+                plan.error(e.path, err)
+            except OSError as err:
+                plan.error(e.path, err)
+            finally:
+                plan.entry = None
+    finally:
+        plan.backup = None
 
 
 def begin(params, method, write=True):
@@ -1968,7 +1991,7 @@ def begin(params, method, write=True):
 
 
 def finish(target, plan, backup, **extra):
-    meta = backup.close() if backup is not None else None
+    meta = close_backup(backup)
     target.close()
     return plan.result(path=target.path, dataset=target.dataset, backup=meta, **extra)
 
@@ -2143,23 +2166,29 @@ def reset_acl_template(params, target, plan, backup):
             {"tag": "other", "qualifier": "", "perms": params.get("other_perms", "---")}]
     mask_p = params.get("mask_perms", "rwx")
     model = base + template_entries(params) + [{"tag": "mask", "qualifier": "", "perms": mask_p}]
-    ui_entries_to_acl(model, True, 0)  # validation avant toute écriture
+    # ACL calculées une fois (validation avant toute écriture, et pas de résolution de noms par objet)
+    acl_dir = with_mask(*ui_entries_to_acl(model, True, 0))
+    acl_file_x = with_mask(*ui_entries_to_acl(model, False, 0o100, x_to_cond=True))
+    acl_file = with_mask(*ui_entries_to_acl(model, False, 0, x_to_cond=True))
     inherit = params.get("inherit", True)
     setgid_dirs = params.get("setgid_dirs", False)
 
     def apply(e):
-        acl, mask = ui_entries_to_acl(model, e.is_dir, e.st.st_mode, x_to_cond=not e.is_dir)
-        acl = with_mask(acl, mask)
-        plan.note(e.path, "modèle d'ACL appliqué" + (", " + owner_change_desc(e.st, uid, gid) if owner_change_desc(e.st, uid, gid) else ""))
+        acl = acl_dir if e.is_dir else (acl_file_x if e.st.st_mode & 0o111 else acl_file)
+        dacl = acl_dir if (e.is_dir and inherit) else []
+        extra = stat.S_ISGID if (e.is_dir and setgid_dirs) else 0
+        oc = owner_change_desc(e.st, uid, gid)
+        if not oc and acl_state_equal(e, acl, dacl) and (e.st.st_mode & extra) == extra:
+            return   # déjà conforme : ni réécriture, ni entrée de sauvegarde inutile
+        plan.note(e.path, "modèle d'ACL appliqué" + (", " + oc if oc else ""))
         if plan.dry_run:
             return
         if uid != -1 or gid != -1:
             os.fchown(e.fd, uid, gid)
         write_access(e.fd, acl)
         if e.is_dir:
-            write_default(e.fd, with_mask(*ui_entries_to_acl(model, True, 0)) if inherit else [])
+            write_default(e.fd, dacl)
         keep = stat.S_IMODE(e.st.st_mode) & (stat.S_ISUID | stat.S_ISGID) if not e.is_dir else 0
-        extra = stat.S_ISGID if (e.is_dir and setgid_dirs) else 0
         if keep or extra:
             os.fchmod(e.fd, stat.S_IMODE(os.fstat(e.fd).st_mode) | keep | extra)
 
@@ -2185,7 +2214,10 @@ def reset_inherit_parent(params, target, plan, backup):
         else:
             new_a = resolve_x_acl(defaults, False, e.st.st_mode if keep_exec else 0)
             new_d = []
-        plan.note(e.path, "hérite de %s" % target.path)
+        oc = owner_change_desc(e.st, root_uid, root_gid) if realign else None
+        if not oc and acl_state_equal(e, new_a, new_d):
+            return   # hérite déjà : rien à écrire
+        plan.note(e.path, "hérite de %s" % target.path + (", " + oc if oc else ""))
         if plan.dry_run:
             return
         if realign:
@@ -2234,7 +2266,7 @@ def reset_mirror_reference(params, target, plan, backup):
         gid = ref["st"].st_gid if copy_owner else -1
         changes = [c for c in (owner_change_desc(e.st, uid, gid),
                                "mode %s → %04o" % (mode_str(e.st.st_mode), mode) if stat.S_IMODE(e.st.st_mode) != mode else None) if c]
-        if posix:
+        if posix and not acl_state_equal(e, acl, dacl):
             changes.append("ACL de la référence")
         if not changes:
             return
@@ -2431,7 +2463,7 @@ def cmd_restore_backup(params):
         abort_backup(backup)
         target.close()
         raise
-    meta_new = backup.close() if backup is not None else None
+    meta_new = close_backup(backup)
     target.close()
     return plan.result(method="from-backup", path=requested, dataset=target.dataset, backup=meta_new,
                        restored_backup=meta, missing=missing, truncated=truncated)

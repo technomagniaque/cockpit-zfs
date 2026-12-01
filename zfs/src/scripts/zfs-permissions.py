@@ -1453,6 +1453,10 @@ def walk(target, params, errors=None):
 
 # --------------------------------------------------------------------------- sauvegardes
 
+# objet absent de la source ou remplacé (supprimé, renommé, devenu lien ou passé dans un autre dataset) :
+# compté comme « manquant » ; toute autre erreur (EIO, EACCES…) est une erreur du plan, pas un manquant
+MISSING_ERRORS = (FileNotFoundError, NotADirectoryError, PermError)
+
 def ensure_backup_dir():
     os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
 
@@ -1505,6 +1509,7 @@ class Backup:
         self.count = 0
         self.closed = False
         self.failed = None    # OSError d'écriture du flux, le cas échéant
+        self.linked = set()   # (st_dev, st_ino) des fichiers à liens multiples déjà enregistrés
         self.meta = {
             "id": backup_id, "format": 2, "path": target.path, "dataset": target.dataset,
             "reason": reason, "created": int(time.time()), "entries": 0, "state": "running",
@@ -1522,6 +1527,12 @@ class Backup:
         os.replace(tmp, self.base + ".json")
 
     def record(self, e):
+        if not e.is_dir and e.st.st_nlink > 1:
+            # lien physique déjà vu : seul le premier enregistrement porte l'état d'origine
+            key = (e.st.st_dev, e.st.st_ino)
+            if key in self.linked:
+                return
+            self.linked.add(key)
         rec = snapshot_state(e.fd, e.st)   # une erreur de lecture de l'objet reste une erreur de l'objet
         rec["r"] = b64(os.fsencode(e.rel))
         try:
@@ -2399,9 +2410,9 @@ def reset_from_snapshot(params, target, plan, backup):
             return
         try:
             nfd, nst = open_rel(srfd, e.rel, root_dev=srst.st_dev, want="d" if e.is_dir else "f")
-        except (OSError, PermError):
+        except MISSING_ERRORS:
             counters["missing"] += 1
-            return
+            return                  # les autres OSError sont comptées par drive()
         try:
             state = snapshot_state(nfd, nst)
         finally:
@@ -2457,6 +2468,7 @@ def cmd_restore_backup(params):
     cross = bool((meta.get("options") or {}).get("cross_datasets"))
     include_xattrs = params.get("restore_xattrs", True)
     missing = 0
+    linked_done = set()   # inodes à liens multiples déjà restaurés
     backup = None
     try:
         # l'état actuel est lui-même sauvegardé : une restauration se défait comme toute autre opération
@@ -2469,10 +2481,20 @@ def cmd_restore_backup(params):
             path = target.path if rel == "." else os.path.join(target.path, rel)
             try:
                 fd, st = open_rel(target.fd, rel, root_dev=None if cross else target.st.st_dev, want=rec["t"])
-            except (OSError, PermError):
+            except MISSING_ERRORS:
                 missing += 1
                 continue
+            except OSError as e:
+                plan.error(path, e)
+                continue
             try:
+                if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+                    # même inode sous un autre nom : le 1er enregistrement est l'état d'origine ; les suivants
+                    # (sauvegardes antérieures à la déduplication) portent l'état déjà modifié
+                    key = (st.st_dev, st.st_ino)
+                    if key in linked_done:
+                        continue
+                    linked_done.add(key)
                 diffs = state_diff(fd, st, rec, include_xattrs)
                 if diffs:
                     plan.note(path, ", ".join(diffs))

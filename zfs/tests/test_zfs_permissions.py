@@ -599,6 +599,35 @@ class PermissionsTest(unittest.TestCase):
         self.ok("reset", method="from-backup", path=self.root, backup_id=b[0]["id"], dry_run=False)
         self.assertNotEqual(self.mode(changed[0]), 0o600)
 
+    def test_liens_physiques_restaures_a_l_etat_d_origine(self):
+        os.chmod(self.p("a/f1"), 0o644)
+        os.link(self.p("a/f1"), self.p("b/lien"))
+        d = self.ok("reset", method="unix-mode", path=self.root, file_mode="0600", dry_run=False, backup=True)
+        # un seul enregistrement pour l'inode partagé (a/f1 = b/lien)
+        self.assertEqual(d["backup"]["entries"], 3)   # a/f1 (= b/lien), a/x.sh, b/f2
+        self.ok("reset", method="from-backup", path=self.root, backup_id=d["backup"]["id"], dry_run=False)
+        self.assertEqual(self.mode("a/f1"), 0o644)
+
+    def test_ancienne_sauvegarde_lien_physique_en_double(self):
+        # sauvegarde antérieure à la déduplication : 2e enregistrement du même inode = état déjà modifié
+        import base64
+        import gzip
+        os.link(self.p("a/f1"), self.p("b/lien"))
+        st = os.lstat(self.p("a/f1"))
+        bdir = self.env["COCKPIT_ZFS_PERM_BACKUP_DIR"]
+        os.makedirs(bdir, exist_ok=True)
+
+        def rec(rel, mode):
+            return {"t": "f", "u": st.st_uid, "g": st.st_gid, "m": mode, "a": None, "d": None,
+                    "x": {}, "f": None, "r": base64.b64encode(rel.encode()).decode()}
+        with gzip.open(os.path.join(bdir, "old.perm.jsonl.gz"), "wt") as f:
+            f.write(json.dumps(rec("a/f1", 0o640)) + "\n" + json.dumps(rec("b/lien", 0o600)) + "\n")
+        with open(os.path.join(bdir, "old.json"), "w") as f:
+            json.dump({"id": "old", "format": 2, "path": self.root, "dataset": "tank/data", "reason": "test",
+                       "created": 0, "entries": 2, "state": "done", "options": {}}, f)
+        self.ok("reset", method="from-backup", path=self.root, backup_id="old", dry_run=False, backup=False)
+        self.assertEqual(self.mode("a/f1"), 0o640)
+
     def test_apply_state_remet_immutable_si_echec(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("zfs_permissions", SCRIPT)

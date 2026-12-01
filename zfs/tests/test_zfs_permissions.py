@@ -32,9 +32,10 @@ FAKE_ZFS = textwrap.dedent(r'''
         with open(log, "a") as f:
             f.write(" ".join(args) + "\n")
     child = os.environ.get("FAKE_CHILD")
+    ds = os.environ.get("FAKE_DS", "tank/data")
     if args[0] == "list":
         print("tank\t-\tno")
-        print("tank/data\t%s\tyes" % root)
+        print("%s\t%s\tyes" % (ds, root))
         if child:
             print("tank/data/child\t%s\tyes" % child)
     elif args[0] == "get":
@@ -199,7 +200,64 @@ class PermissionsTest(unittest.TestCase):
         self.assertEqual(self.mode("a/x.sh"), 0o755)
         lst = self.ok("backups")
         self.assertIn(backup_id, [b["id"] for b in lst["backups"]])
-        self.ok("delete-backup", id=backup_id)
+        self.assertEqual(lst["invalid"], [])
+        # suppression définitive : refusée sans confirmation explicite
+        self.assertFalse(self.call("delete-backup", id=backup_id)["ok"])
+        self.assertIn(backup_id, [b["id"] for b in self.ok("backups")["backups"]])
+        self.ok("delete-backup", id=backup_id, confirm=True)
+        self.assertNotIn(backup_id, [b["id"] for b in self.ok("backups")["backups"]])
+
+    def test_backup_id_dataset_avec_espace_et_deux_points(self):
+        # noms de dataset ZFS valides : l'identifiant de sauvegarde doit rester restaurable
+        self.env["FAKE_DS"] = "tank/mes donnees:2026"
+        os.chmod(self.p("a/f1"), 0o640)
+        d = self.ok("reset", method="unix-mode", path=self.root, file_mode="0600", dry_run=False, backup=True)
+        bid = d["backup"]["id"]
+        self.assertRegex(bid, r"^[A-Za-z0-9._-]+$")
+        self.assertEqual(d["backup"]["state"], "done")
+        self.ok("reset", method="from-backup", path=self.root, backup_id=bid, dry_run=False)
+        self.assertEqual(self.mode("a/f1"), 0o640)
+        self.ok("delete-backup", id=bid, confirm=True)
+
+    def test_restauration_sauvegarde_etat_actuel(self):
+        os.chmod(self.p("a/f1"), 0o640)
+        d1 = self.ok("reset", method="unix-mode", path=self.root, file_mode="0600", dry_run=False, backup=True)
+        os.chmod(self.p("a/f1"), 0o604)   # changé après coup : doit pouvoir être retrouvé
+        r = self.ok("reset", method="from-backup", path=self.root, backup_id=d1["backup"]["id"], dry_run=False)
+        self.assertEqual(self.mode("a/f1"), 0o640)
+        self.assertIsNotNone(r["backup"])
+        self.assertGreater(r["backup"]["entries"], 0)
+        self.ok("reset", method="from-backup", path=self.root, backup_id=r["backup"]["id"], dry_run=False)
+        self.assertEqual(self.mode("a/f1"), 0o604)
+
+    def test_sauvegarde_tronquee_restaurable(self):
+        os.chmod(self.p("a/f1"), 0o640)
+        os.chmod(self.p("b/f2"), 0o640)
+        d = self.ok("reset", method="unix-mode", path=self.root, file_mode="0600", dry_run=False, backup=True)
+        gz = os.path.join(self.env["COCKPIT_ZFS_PERM_BACKUP_DIR"], d["backup"]["id"] + ".perm.jsonl.gz")
+        with open(gz, "rb") as f:
+            raw = f.read()
+        with open(gz, "wb") as f:
+            f.write(raw[:-12])   # fin du flux gzip perdue (opération tuée)
+        r = self.ok("reset", method="from-backup", path=self.root, backup_id=d["backup"]["id"], dry_run=False)
+        self.assertTrue(r["truncated"])
+        self.assertEqual(self.mode("a/f1"), 0o640)
+
+    def test_interruption_sigterm_sauvegarde_restaurable(self):
+        import signal as _signal
+        os.chmod(self.p("a/f1"), 0o640)
+        self.env["COCKPIT_ZFS_PERM_TEST_RACE"] = json.dumps({"trigger": "b", "signal": int(_signal.SIGTERM)})
+        d = self.call("reset", method="unix-mode", path=self.root, file_mode="0600", dry_run=False, backup=True)
+        self.env.pop("COCKPIT_ZFS_PERM_TEST_RACE")
+        self.assertFalse(d["ok"])
+        self.assertIn("interrompue", d["error"])
+        self.assertEqual(self.mode("a/f1"), 0o600)      # modifié avant l'arrêt
+        self.assertNotEqual(self.mode("b/f2"), 0o600)   # jamais atteint
+        backups = self.ok("backups")["backups"]
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0]["state"], "interrupted")
+        self.ok("reset", method="from-backup", path=self.root, backup_id=backups[0]["id"], dry_run=False)
+        self.assertEqual(self.mode("a/f1"), 0o640)
 
     def test_from_snapshot(self):
         # faux snapshot : même arborescence sous .zfs/snapshot/s1 avec d'autres modes
@@ -469,6 +527,27 @@ class PermissionsTest(unittest.TestCase):
     def test_backup_ids_unique(self):
         ids = {self.ok("reset", method="clear-ntacl", path=self.root, dry_run=False, backup=True)["backup"]["id"] for _ in range(3)}
         self.assertEqual(len(ids), 3)
+
+    def test_apply_state_remet_immutable_si_echec(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("zfs_permissions", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        f = self.p("a/f1")
+        if subprocess.run(["chattr", "+i", f], stderr=subprocess.DEVNULL).returncode != 0:
+            self.skipTest("chattr +i impossible ici")
+        try:
+            fd = os.open(f, os.O_RDONLY)
+            try:
+                st = os.fstat(fd)
+                bad = {"u": -5, "g": -5, "m": 0o600, "a": None, "d": None, "x": None, "f": 0}
+                with self.assertRaises((OverflowError, OSError)):
+                    mod.apply_state(fd, st, bad, False)
+                self.assertTrue(mod.get_fsflags_fd(fd) & mod.FS_IMMUTABLE_FL)
+            finally:
+                os.close(fd)
+        finally:
+            subprocess.run(["chattr", "-i", f])
 
     def test_set_acl_backup_and_restore(self):
         entry = [{"tag": "user", "qualifier": "nobody", "perms": "rwx"}]

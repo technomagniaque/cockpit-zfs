@@ -65,7 +65,7 @@
 			<div class="mt-2"><WalkOptionsForm :modelValue="walk" /></div>
 		</details>
 
-		<label v-if="method !== 'from-backup'" class="flex items-center gap-2 text-sm text-default">
+		<label class="flex items-center gap-2 text-sm text-default">
 			<input type="checkbox" v-model="backup" class="input-checkbox" />
 			Sauvegarder l'état de chaque objet avant de le modifier (restaurable)
 		</label>
@@ -222,7 +222,12 @@ watch([opts, walk, backup, () => props.path], () => {
 
 async function refreshSources() {
 	snapshots.value = props.dataset ? await listDatasetSnapshots(props.dataset) : [];
-	try { backups.value = (await listBackups()).backups; } catch { backups.value = []; }
+	try {
+		backups.value = (await listBackups()).backups;
+	} catch (e: any) {
+		backups.value = [];
+		pushNotification(new Notification('Liste des sauvegardes illisible', e.message, 'error', 6000));
+	}
 }
 watch(() => props.dataset, refreshSources);
 onMounted(refreshSources);

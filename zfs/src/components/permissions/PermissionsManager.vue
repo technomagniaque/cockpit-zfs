@@ -170,12 +170,21 @@
 							<td class="py-1 text-default">{{ new Date(b.created * 1000).toLocaleString() }}</td>
 							<td class="font-mono text-default break-all">{{ b.path }}</td>
 							<td class="text-default">{{ b.reason }}</td>
-							<td class="text-default">{{ b.entries }}</td>
-							<td class="text-right"><button class="text-danger text-xs" @click="removeBackup(b.id)">supprimer</button></td>
+							<td class="text-default">
+								{{ b.entries }}
+								<span v-if="b.state === 'interrupted'" class="text-warning">(opération interrompue)</span>
+								<span v-else-if="b.state === 'running'" class="text-warning">(en cours ou tuée)</span>
+							</td>
+							<td class="text-right">
+								<button class="text-danger text-xs" @click="removeBackup(b.id)">
+									{{ deletePending === b.id ? 'confirmer la suppression définitive' : 'supprimer' }}
+								</button>
+							</td>
 						</tr>
 					</tbody>
 				</table>
 				<div v-if="!backups.length" class="text-muted">Aucune sauvegarde.</div>
+				<div v-for="i in invalidBackups" :key="i.file" class="text-danger">Métadonnées illisibles : {{ i.file }} ({{ i.error }})</div>
 			</div>
 
 			<!-- Préréglages de propriétés -->
@@ -316,10 +325,28 @@ async function audit() {
 
 // ---- sauvegardes
 const backups = ref<BackupMeta[]>([]);
+const invalidBackups = ref<{ file: string; error: string }[]>([]);
+/** sauvegarde dont la suppression attend la 2e pression (suppression définitive) */
+const deletePending = ref<string | null>(null);
 async function loadBackups() {
-	try { backups.value = (await listBackups()).backups; } catch { backups.value = []; }
+	deletePending.value = null;
+	try {
+		const r = await listBackups();
+		backups.value = r.backups;
+		invalidBackups.value = r.invalid ?? [];
+	} catch (e: any) {
+		backups.value = [];
+		invalidBackups.value = [];
+		pushNotification(new Notification('Liste des sauvegardes illisible', e.message, 'error', 6000));
+	}
 }
 async function removeBackup(id: string) {
+	// 1re pression : arme la confirmation ; 2e pression sur la même ligne : suppression
+	if (deletePending.value !== id) {
+		deletePending.value = id;
+		return;
+	}
+	deletePending.value = null;
 	try {
 		await deleteBackup(id);
 		await loadBackups();

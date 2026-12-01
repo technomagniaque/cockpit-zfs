@@ -49,11 +49,13 @@ import os
 import pwd
 import re
 import shlex
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import time
+import zlib
 
 BACKUP_DIR = os.environ.get("COCKPIT_ZFS_PERM_BACKUP_DIR", "/var/lib/cockpit-zfs/permission-backups")
 SAMPLE_LIMIT = 50
@@ -146,6 +148,23 @@ RESET_METHODS = {
 
 class PermError(Exception):
     pass
+
+
+class Interrupted(BaseException):
+    """SIGTERM / SIGHUP / SIGINT reçu (page Cockpit fermée, session coupée…) : l'opération s'arrête
+    proprement, la sauvegarde en cours est fermée et reste restaurable."""
+
+
+def _on_signal(signum, _frame):
+    # un seul arrêt : les signaux suivants n'interrompent pas le nettoyage
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, signal.SIG_IGN)
+    raise Interrupted("signal %d reçu : opération interrompue" % signum)
+
+
+def install_signal_handlers():
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, _on_signal)
 
 
 # --------------------------------------------------------------------------- utilitaires
@@ -258,12 +277,20 @@ def fd_removexattr(fd, name):
             raise
 
 
+# FS_IOC_GETFLAGS non pris en charge par le système de fichiers (ou l'objet) : attributs inconnus
+FSFLAGS_UNSUPPORTED = {errno.ENOTTY, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS}
+
+
 def get_fsflags_fd(fd):
+    """Attributs chattr du descripteur ; None seulement s'ils ne sont pas pris en charge.
+    Toute autre erreur (EIO…) remonte : jamais de valeur inventée."""
     try:
         buf = fcntl.ioctl(fd, FS_IOC_GETFLAGS, struct.pack("i", 0))
         return struct.unpack("i", buf)[0]
-    except OSError:
-        return None
+    except OSError as e:
+        if e.errno in FSFLAGS_UNSUPPORTED:
+            return None
+        raise
 
 
 def set_fsflags_fd(fd, flags):
@@ -1318,12 +1345,18 @@ class Entry:
 
 def _race_hook(rel, root_path):
     """Hook de test : COCKPIT_ZFS_PERM_TEST_RACE='{"trigger": rel, "swap": rel, "target": chemin}'
-    remplace un dossier par un lien symbolique juste avant l'ouverture de `trigger`."""
+    remplace un dossier par un lien symbolique juste avant l'ouverture de `trigger` ;
+    '{"trigger": rel, "signal": n}' s'envoie le signal n à cet endroit (arrêt en plein parcours)."""
     spec = os.environ.get("COCKPIT_ZFS_PERM_TEST_RACE")
     if not spec:
         return
     cfg = json.loads(spec)
     if cfg.get("done") or cfg.get("trigger") != rel:
+        return
+    if "signal" in cfg:
+        cfg["done"] = True
+        os.environ["COCKPIT_ZFS_PERM_TEST_RACE"] = json.dumps(cfg)
+        os.kill(os.getpid(), int(cfg["signal"]))
         return
     victim = os.path.join(root_path, cfg["swap"])
     os.rename(victim, victim + ".orig")
@@ -1427,68 +1460,121 @@ def snapshot_state(fd, st):
         "a": b64(fd_getxattr(fd, ACCESS_XATTR)),
         "d": b64(fd_getxattr(fd, DEFAULT_XATTR)) if stat.S_ISDIR(st.st_mode) else None,
         "x": {NTACL_XATTR: b64(fd_getxattr(fd, NTACL_XATTR)), DOSATTRIB_XATTR: b64(fd_getxattr(fd, DOSATTRIB_XATTR))},
-        "f": (flags or 0) & PROTECT_FLAGS,
+        "f": None if flags is None else flags & PROTECT_FLAGS,   # None : attributs non pris en charge
     }
+
+
+BACKUP_ID_CHARS = re.compile(r"[A-Za-z0-9._-]+")
 
 
 class Backup:
     """Sauvegarde au fil du parcours : l'état de chaque objet est écrit avant sa
-    modification (propriétaire, mode, ACL brutes, ACL NT, DOSATTRIB, immutable)."""
+    modification (propriétaire, mode, ACL brutes, ACL NT, DOSATTRIB, immutable).
+
+    Robustesse (le parcours peut être tué en plein travail) :
+      - les métadonnées (.json) sont écrites dès la création, avec state = "running" ;
+      - chaque enregistrement est poussé au noyau (Z_SYNC_FLUSH) AVANT la modification de l'objet :
+        même après un kill -9, le fichier .gz se relit jusqu'au dernier objet modifié ;
+      - close() réécrit les métadonnées de façon atomique (state = "done" ou "interrupted")."""
 
     def __init__(self, target, reason, params):
         ensure_backup_dir()
-        safe = target.dataset.replace("/", "_")
+        # identifiant limité à BACKUP_ID_CHARS : un dataset « tank/mes données » ou « tank/a:b » doit rester
+        # restaurable et supprimable (backup_files refuse tout autre caractère)
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", target.dataset)
         stamp = time.strftime("%Y%m%d-%H%M%S") + "-%06d" % (int(time.time() * 1e6) % 1000000)
-        backup_id = "%s-%s" % (safe, stamp)
+        base_id = "%s-%s" % (safe, stamp)
         n = 1
-        while os.path.exists(os.path.join(BACKUP_DIR, backup_id + ".json")):
-            n += 1
-            backup_id = "%s-%s-%d" % (safe, stamp, n)
+        while True:
+            backup_id = base_id if n == 1 else "%s-%d" % (base_id, n)
+            try:
+                fd = os.open(os.path.join(BACKUP_DIR, backup_id + ".perm.jsonl.gz"),
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                break
+            except FileExistsError:
+                n += 1
         self.id = backup_id
         self.base = os.path.join(BACKUP_DIR, backup_id)
-        fd = os.open(self.base + ".perm.jsonl.gz", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
-        self.f = gzip.open(os.fdopen(fd, "wb"), "wb")
+        self.raw = os.fdopen(fd, "wb")
+        self.f = gzip.GzipFile(fileobj=self.raw, mode="wb")
         self.count = 0
+        self.closed = False
         self.meta = {
             "id": backup_id, "format": 2, "path": target.path, "dataset": target.dataset,
-            "reason": reason, "created": int(time.time()), "entries": 0,
+            "reason": reason, "created": int(time.time()), "entries": 0, "state": "running",
             "options": {k: params.get(k) for k in ("recursive", "include_root", "cross_datasets", "max_depth", "include", "exclude", "types")},
         }
+        self._write_meta()
+
+    def _write_meta(self):
+        tmp = self.base + ".json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.meta, f, ensure_ascii=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.base + ".json")
 
     def record(self, e):
         rec = snapshot_state(e.fd, e.st)
         rec["r"] = b64(os.fsencode(e.rel))
         self.f.write((json.dumps(rec) + "\n").encode("ascii"))
+        self.f.flush()   # Z_SYNC_FLUSH + write : l'état est chez le noyau avant la modification
         self.count += 1
 
-    def close(self):
-        self.f.close()
+    def close(self, interrupted=False):
+        if self.closed:
+            return self.meta
+        self.closed = True
+        self.f.close()          # écrit la fin du flux gzip (ne ferme pas self.raw)
+        self.raw.flush()
+        os.fsync(self.raw.fileno())
+        self.raw.close()
         self.meta["entries"] = self.count
         self.meta["size"] = os.path.getsize(self.base + ".perm.jsonl.gz")
-        fd = os.open(self.base + ".json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(self.meta, f, ensure_ascii=True)
+        self.meta["state"] = "interrupted" if interrupted else "done"
+        self._write_meta()
         return self.meta
+
+
+def abort_backup(backup):
+    """Ferme la sauvegarde après une erreur ou une interruption. Elle est gardée (restaurable) dès
+    qu'elle contient un objet ; une sauvegarde vide est retirée."""
+    if backup is None:
+        return None
+    meta = backup.close(interrupted=True)
+    if meta["entries"] == 0:
+        for suffix in (".perm.jsonl.gz", ".json"):
+            try:
+                os.unlink(backup.base + suffix)
+            except FileNotFoundError:
+                pass
+        return None
+    return meta
 
 
 def list_backups(_params):
     if not os.path.isdir(BACKUP_DIR):
-        return {"backups": []}
-    out = []
+        return {"backups": [], "invalid": []}
+    out, invalid = [], []
     for name in sorted(os.listdir(BACKUP_DIR), reverse=True):
         if name.endswith(".json"):
             try:
                 with open(os.path.join(BACKUP_DIR, name)) as f:
                     meta = json.load(f)
-                if meta.get("format") == 2:
-                    out.append(meta)
-            except (OSError, ValueError):
-                pass  # métadonnées de sauvegarde illisibles ou JSON corrompu ignorés dans la liste
-    return {"backups": out}
+            except (OSError, ValueError) as e:
+                # signalé, pas caché : l'interface affiche les métadonnées illisibles
+                invalid.append({"file": name, "error": getattr(e, "strerror", None) or str(e)})
+                continue
+            if isinstance(meta, dict) and meta.get("format") == 2:
+                out.append(meta)
+            else:
+                invalid.append({"file": name, "error": "format de sauvegarde inconnu"})
+    return {"backups": out, "invalid": invalid}
 
 
 def backup_files(backup_id):
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", backup_id or ""):
+    if not isinstance(backup_id, str) or not BACKUP_ID_CHARS.fullmatch(backup_id):
         raise PermError("Identifiant de sauvegarde invalide")
     base = os.path.join(BACKUP_DIR, backup_id)
     if not os.path.exists(base + ".perm.jsonl.gz") or not os.path.exists(base + ".json"):
@@ -1498,6 +1584,10 @@ def backup_files(backup_id):
 
 def delete_backup(params):
     data, meta = backup_files(params.get("id"))
+    # suppression définitive : exige une confirmation explicite (l'interface la demande avant d'appeler)
+    if params.get("confirm") is not True:
+        raise PermError("Suppression de la sauvegarde %s refusée sans confirmation explicite (paramètre confirm)"
+                        % params.get("id"))
     os.unlink(data)
     os.unlink(meta)
     return {"deleted": params.get("id")}
@@ -1933,7 +2023,12 @@ def cmd_set_acl(params):
             write_default(e.fd, new_d)
 
     plan.command("ACL écrites par descripteur (xattr system.posix_acl_*)")
-    drive(target, params, plan, backup, apply)
+    try:
+        drive(target, params, plan, backup, apply)
+    except BaseException:
+        abort_backup(backup)
+        target.close()
+        raise
     return finish(target, plan, backup)
 
 
@@ -2138,34 +2233,47 @@ def reset_mirror_reference(params, target, plan, backup):
 
 
 def apply_state(fd, cur_st, state, include_xattrs):
-    """Réapplique un état (snapshot ou sauvegarde) sur un descripteur."""
+    """Réapplique un état (snapshot ou sauvegarde) sur un descripteur.
+    Si une étape échoue, les attributs immutable / append-only retirés au début sont remis : un objet
+    protégé ne perd jamais sa protection à cause d'une restauration ratée."""
     flags = get_fsflags_fd(fd)
-    if flags and flags & PROTECT_FLAGS:
+    unlocked = bool(flags and flags & PROTECT_FLAGS)
+    if unlocked:
         set_fsflags_fd(fd, flags & ~PROTECT_FLAGS)
-    os.fchown(fd, state["u"], state["g"])
-    raw_a = unb64(state.get("a"))
-    if raw_a:
-        os.setxattr(fd, ACCESS_XATTR, raw_a)
-    else:
-        fd_removexattr(fd, ACCESS_XATTR)
-    if stat.S_ISDIR(cur_st.st_mode):
-        raw_d = unb64(state.get("d"))
-        if raw_d:
-            os.setxattr(fd, DEFAULT_XATTR, raw_d)
+    try:
+        os.fchown(fd, state["u"], state["g"])
+        raw_a = unb64(state.get("a"))
+        if raw_a:
+            os.setxattr(fd, ACCESS_XATTR, raw_a)
         else:
-            fd_removexattr(fd, DEFAULT_XATTR)
-    os.fchmod(fd, state["m"])
-    if include_xattrs:
-        for name, val in (state.get("x") or {}).items():
-            raw = unb64(val)
-            if raw is None:
-                fd_removexattr(fd, name)
+            fd_removexattr(fd, ACCESS_XATTR)
+        if stat.S_ISDIR(cur_st.st_mode):
+            raw_d = unb64(state.get("d"))
+            if raw_d:
+                os.setxattr(fd, DEFAULT_XATTR, raw_d)
             else:
-                os.setxattr(fd, name, raw)
+                fd_removexattr(fd, DEFAULT_XATTR)
+        os.fchmod(fd, state["m"])
+        if include_xattrs:
+            for name, val in (state.get("x") or {}).items():
+                raw = unb64(val)
+                if raw is None:
+                    fd_removexattr(fd, name)
+                else:
+                    os.setxattr(fd, name, raw)
+    except BaseException:
+        if unlocked:
+            set_fsflags_fd(fd, flags)
+        raise
     want = state.get("f", 0)
-    flags = get_fsflags_fd(fd)
-    if flags is not None and (flags & PROTECT_FLAGS) != want:
-        set_fsflags_fd(fd, (flags & ~PROTECT_FLAGS) | want)
+    if want is None:
+        # attributs inconnus dans la source : on garde ceux de l'objet
+        if unlocked:
+            set_fsflags_fd(fd, flags)
+        return
+    cur = get_fsflags_fd(fd)
+    if cur is not None and (cur & PROTECT_FLAGS) != want:
+        set_fsflags_fd(fd, (cur & ~PROTECT_FLAGS) | want)
 
 
 def state_diff(fd, st, state, include_xattrs):
@@ -2179,7 +2287,8 @@ def state_diff(fd, st, state, include_xattrs):
         diffs.append("ACL")
     if include_xattrs and cur["x"] != (state.get("x") or cur["x"]):
         diffs.append("ACL NT / attributs DOS")
-    if cur["f"] != state.get("f", cur["f"]):
+    want = state.get("f", cur["f"])
+    if cur["f"] is not None and want is not None and cur["f"] != want:
         diffs.append("immutable / append-only")
     return diffs
 
@@ -2235,6 +2344,27 @@ def reset_from_snapshot(params, target, plan, backup):
     return {"snapshot": "%s@%s" % (target.dataset, snap), **counters}
 
 
+def _backup_records(data):
+    """Enregistrements d'une sauvegarde. Un flux coupé (opération tuée, disque plein) se relit jusqu'au
+    dernier enregistrement complet ; le second élément indique la troncature."""
+    out = []
+    truncated = False
+    with gzip.open(data, "rb") as f:
+        while True:
+            try:
+                line = f.readline()
+            except (EOFError, zlib.error, gzip.BadGzipFile):
+                truncated = True
+                break
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                truncated = True   # dernière ligne incomplète
+                break
+            out.append(json.loads(line))
+    return out, truncated
+
+
 def cmd_restore_backup(params):
     data, meta_path = backup_files(params.get("backup_id"))
     with open(meta_path) as f:
@@ -2243,39 +2373,48 @@ def cmd_restore_backup(params):
     root_path = meta["path"]
     if requested != root_path and not requested.startswith(root_path.rstrip("/") + "/"):
         raise PermError("La sauvegarde couvre %s, pas %s" % (root_path, requested))
+    records, truncated = _backup_records(data)
     target = resolve_target({"path": root_path}, write=True).open()
     plan = Plan(params.get("dry_run", True))
     prefix = os.path.relpath(requested, root_path)
     cross = bool((meta.get("options") or {}).get("cross_datasets"))
     include_xattrs = params.get("restore_xattrs", True)
     missing = 0
+    backup = None
     try:
-        with gzip.open(data, "rb") as f:
-            for line in f:
-                rec = json.loads(line)
-                rel = os.fsdecode(unb64(rec["r"]))
-                if prefix != "." and rel != prefix and not rel.startswith(prefix + "/"):
-                    continue
-                path = target.path if rel == "." else os.path.join(target.path, rel)
-                try:
-                    fd, st = open_rel(target.fd, rel, root_dev=None if cross else target.st.st_dev, want=rec["t"])
-                except (OSError, PermError):
-                    missing += 1
-                    continue
-                try:
-                    diffs = state_diff(fd, st, rec, include_xattrs)
-                    if diffs:
-                        plan.note(path, ", ".join(diffs))
-                        if not plan.dry_run:
-                            apply_state(fd, st, rec, include_xattrs)
-                except OSError as e:
-                    plan.error(path, e)
-                finally:
-                    os.close(fd)
-    finally:
+        # l'état actuel est lui-même sauvegardé : une restauration se défait comme toute autre opération
+        if not plan.dry_run and params.get("backup", True):
+            backup = Backup(target, "avant restauration de %s" % meta["id"], meta.get("options") or {})
+        for rec in records:
+            rel = os.fsdecode(unb64(rec["r"]))
+            if prefix != "." and rel != prefix and not rel.startswith(prefix + "/"):
+                continue
+            path = target.path if rel == "." else os.path.join(target.path, rel)
+            try:
+                fd, st = open_rel(target.fd, rel, root_dev=None if cross else target.st.st_dev, want=rec["t"])
+            except (OSError, PermError):
+                missing += 1
+                continue
+            try:
+                diffs = state_diff(fd, st, rec, include_xattrs)
+                if diffs:
+                    plan.note(path, ", ".join(diffs))
+                    if not plan.dry_run:
+                        if backup is not None:
+                            backup.record(Entry(path, rel, fd, st))
+                        apply_state(fd, st, rec, include_xattrs)
+            except OSError as e:
+                plan.error(path, e)
+            finally:
+                os.close(fd)
+    except BaseException:
+        abort_backup(backup)
         target.close()
-    return plan.result(method="from-backup", path=requested, dataset=target.dataset, backup=None,
-                       restored_backup=meta, missing=missing)
+        raise
+    meta_new = backup.close() if backup is not None else None
+    target.close()
+    return plan.result(method="from-backup", path=requested, dataset=target.dataset, backup=meta_new,
+                       restored_backup=meta, missing=missing, truncated=truncated)
 
 
 def reset_clear_ntacl(params, target, plan, backup):
@@ -2374,14 +2513,8 @@ def cmd_reset(params):
     try:
         extra = RESET_IMPL[method](params, target, plan, backup) or {}
     except BaseException:
-        meta = backup.close() if backup is not None else None
+        abort_backup(backup)
         target.close()
-        if meta is not None and meta["entries"] == 0:
-            for suffix in (".perm.jsonl.gz", ".json"):
-                try:
-                    os.unlink(os.path.join(BACKUP_DIR, meta["id"] + suffix))
-                except OSError:
-                    pass
         raise
     return finish(target, plan, backup, method=method, **extra)
 
@@ -3309,12 +3442,13 @@ def main(argv):
     if len(argv) < 2 or argv[1] not in COMMANDS:
         emit({"ok": False, "error": "Commande inconnue. Choix : " + ", ".join(COMMANDS)})
         return 0
+    install_signal_handlers()
     try:
         params = json.loads(argv[2]) if len(argv) > 2 and argv[2] else {}
         result = COMMANDS[argv[1]](params)
         result["ok"] = True
         emit(result)
-    except PermError as e:
+    except (PermError, Interrupted) as e:
         emit({"ok": False, "error": str(e)})
     except Exception as e:  # erreur inattendue : on renvoie la trace au lieu de planter l'interface
         import traceback

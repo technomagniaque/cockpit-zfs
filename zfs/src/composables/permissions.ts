@@ -217,6 +217,8 @@ export interface PlanResult {
 	error_count: number;
 	backup?: BackupMeta | null;
 	missing?: number;
+	/** restauration : la sauvegarde source était coupée (relue jusqu'au dernier enregistrement complet) */
+	truncated?: boolean;
 	[key: string]: unknown;
 }
 
@@ -228,6 +230,8 @@ export interface BackupMeta {
 	created: number;
 	entries: number;
 	size: number;
+	/** running : opération en cours ou tuée sans nettoyage ; interrupted : arrêtée (signal, erreur) mais restaurable */
+	state?: 'running' | 'done' | 'interrupted';
 }
 
 export interface AuditResult {
@@ -310,8 +314,9 @@ export const setAcl = (params: { path: string; action: 'set' | 'modify' | 'remov
 	permissionsCall<PlanResult>('set-acl', params);
 export const resetPermissions = (method: ResetMethod, path: string, options: Record<string, unknown>, dryRun: boolean) =>
 	permissionsCall<PlanResult>('reset', { ...options, method, path, dry_run: dryRun });
-export const listBackups = () => permissionsCall<{ backups: BackupMeta[] }>('backups');
-export const deleteBackup = (id: string) => permissionsCall('delete-backup', { id });
+export const listBackups = () => permissionsCall<{ backups: BackupMeta[]; invalid?: { file: string; error: string }[] }>('backups');
+/** Suppression définitive : n'appeler qu'après confirmation de l'utilisateur (le backend exige confirm). */
+export const deleteBackup = (id: string) => permissionsCall('delete-backup', { id, confirm: true });
 export const getDelegation = (dataset: string) =>
 	permissionsCall<{ dataset: string; entries: DelegationEntry[]; known_perms: string[]; raw: string }>('delegation', { dataset });
 /** Permissions refusées pour « tout le monde » sans confirmation (même liste que EVERYONE_DANGEROUS_PERMS du backend). */

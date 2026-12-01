@@ -7,6 +7,9 @@
 			<span v-if="plan.error_count" class="text-danger">{{ plan.error_count }} erreur(s)</span>
 			<span v-if="plan.missing" class="text-muted">{{ plan.missing }} chemin(s) absent(s) ignoré(s)</span>
 			<span v-if="plan.backup" class="text-success">Sauvegarde : {{ plan.backup.id }}</span>
+			<span v-if="plan.truncated" class="text-warning">
+				Sauvegarde source tronquée (opération tuée) : restaurée jusqu'au dernier objet enregistré
+			</span>
 		</div>
 		<div v-if="plan.commands?.length" class="mt-2">
 			<div class="text-muted">Commandes</div>

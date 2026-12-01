@@ -7,17 +7,16 @@ import subprocess
 def check_key(fileSystemName, passphrase):
     if not passphrase:
         return False
-    try:
-        process = subprocess.Popen(
-            ['zfs', 'load-key', '-n', '--', fileSystemName],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        process.communicate(input=passphrase.encode('utf-8'))
-        return process.returncode == 0
-    except OSError:
-        return False
+    # zfs introuvable ou non exécutable : l'erreur remonte (code de sortie non nul) au lieu
+    # d'être présentée comme « passphrase invalide »
+    process = subprocess.Popen(
+        ['zfs', 'load-key', '-n', '--', fileSystemName],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    process.communicate(input=passphrase.encode('utf-8'))
+    return process.returncode == 0
 
 
 def main():

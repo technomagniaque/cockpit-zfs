@@ -19,6 +19,7 @@
 
 		<template v-if="result">
 			<div class="text-xs text-muted">Fichiers lus : <span class="font-mono">{{ result.exports_files.join(', ') }}</span></div>
+			<div v-for="e in result.exports_errors ?? []" :key="e" class="text-xs text-danger">{{ e }}</div>
 			<table class="w-full text-xs">
 				<thead>
 					<tr class="text-left text-muted">

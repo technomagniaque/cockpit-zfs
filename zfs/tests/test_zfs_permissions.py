@@ -549,6 +549,22 @@ class PermissionsTest(unittest.TestCase):
         finally:
             subprocess.run(["chattr", "-i", f])
 
+    def test_audit_signale_les_erreurs_de_parcours(self):
+        out = os.path.join(self.tmp, "dehors")
+        os.makedirs(out)
+        self.env["COCKPIT_ZFS_PERM_TEST_RACE"] = json.dumps({"trigger": "b", "swap": "b", "target": out})
+        d = self.ok("audit", path=self.root)
+        self.env.pop("COCKPIT_ZFS_PERM_TEST_RACE")
+        self.assertEqual(d["error_count"], 1, d["errors"])
+        self.assertEqual(d["errors"][0]["path"], self.p("b"))
+
+    def test_inspect_enfants_tronques(self):
+        d = self.ok("inspect", path=self.root, children_limit=1)
+        self.assertEqual(len(d["children"]), 1)
+        self.assertTrue(d["children_truncated"])
+        self.assertEqual(d["children_total"], 2)
+        self.assertEqual(d["children_errors"], [])
+
     def test_set_acl_backup_and_restore(self):
         entry = [{"tag": "user", "qualifier": "nobody", "perms": "rwx"}]
         d = self.ok("set-acl", path=self.root, recursive=True, action="modify", access=entry, default=[], dry_run=False, backup=True)
@@ -1055,6 +1071,15 @@ class NfsDatasetsTest(unittest.TestCase):
         self.assertTrue(self.ds(d, "tank/data")["compat"]["v3"])
         # sous-dataset dont le chemin contient une espace : enfant de child2, non exporté
         self.assertIn("hidden_child", self.codes(d, "tank/data/child2/sub"))
+
+    def test_exports_illisible_signale(self):
+        os.makedirs(self.exports)   # /etc/exports devenu un dossier : illisible, pas « absent »
+        d = self.ok("nfs-datasets", dataset="tank/data")
+        self.assertEqual(len(d["exports_errors"]), 1, d["exports_errors"])
+        # sharenfs refusé : les doublons ne peuvent pas être vérifiés
+        r = self.call("nfs-sharenfs", dataset="tank/data", op="set", value="rw=@10.0.0.0/24", dry_run=True)
+        self.assertFalse(r["ok"])
+        self.assertIn("illisibles", r["error"])
 
     def test_crossmnt_parent(self):
         self.write_exports("%s *(rw,crossmnt,fsid=1)\n" % self.root)

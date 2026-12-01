@@ -63,7 +63,12 @@
 				<AclEditor :path="state.path" :acl="state.acl" :aclMode="state.acl_mode" :isDir="state.info.type === 'dir'" @changed="inspect" />
 				<Nfs4Panel :view="state.nfs4_view" :v3="state.nfs3_view" :path="state.path" :isDir="state.info.type === 'dir'" />
 				<details v-if="state.children.length" class="text-sm">
-					<summary class="cursor-pointer text-default font-medium">Contenu ({{ state.children.length }})</summary>
+					<summary class="cursor-pointer text-default font-medium">
+						Contenu ({{ state.children.length }}{{ state.children_truncated ? ' sur ' + state.children_total : '' }})
+					</summary>
+					<ul v-if="state.children_errors?.length" class="text-xs font-mono text-danger">
+						<li v-for="e in state.children_errors" :key="e.path" class="break-all">{{ e.path }} — {{ e.error }}</li>
+					</ul>
 					<table class="w-full mt-1 text-xs">
 						<thead><tr class="text-left text-muted"><th>Nom</th><th>Mode</th><th>Propriétaire</th><th>Groupe</th><th>Indicateurs</th></tr></thead>
 						<tbody>
@@ -100,6 +105,10 @@
 					<div class="text-default">
 						{{ auditResult.total }} objets ({{ auditResult.dirs }} dossiers, {{ auditResult.files }} fichiers)
 						<span v-if="auditResult.truncated" class="text-warning">— tronqué</span>
+						<span v-if="auditResult.error_count" class="text-danger">— {{ auditResult.error_count }} objet(s) illisible(s)</span>
+						<ul v-if="auditResult.errors?.length" class="text-xs font-mono text-danger">
+							<li v-for="(e, i) in auditResult.errors" :key="i" class="break-all">{{ e.path }} — {{ e.error }}</li>
+						</ul>
 					</div>
 					<div v-if="auditResult.nfs4" class="rounded border border-default p-2 space-y-1">
 						<div class="font-medium text-default">NFSv4.1</div>

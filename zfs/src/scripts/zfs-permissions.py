@@ -1610,8 +1610,10 @@ def describe(path, st=None):
     }
     try:
         x = os.listxattr(path, follow_symlinks=False)
-    except OSError:
-        x = []
+    except OSError as e:
+        if e.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        x = []   # xattrs non pris en charge
     info["xattrs"] = x
     info["has_ntacl"] = NTACL_XATTR in x
     info["has_posix_acl"] = ACCESS_XATTR in x or DEFAULT_XATTR in x
@@ -1631,33 +1633,33 @@ def describe(path, st=None):
     return info
 
 
+def path_getxattr(path, name):
+    """xattr d'un chemin sans suivre les liens ; None seulement si absent ou non pris en charge.
+    Toute autre erreur remonte : une ACL illisible n'est jamais remplacée par l'ACL dérivée du mode."""
+    try:
+        return os.getxattr(path, name, follow_symlinks=False)
+    except OSError as e:
+        if e.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+            return None
+        raise
+
+
 def raw_acls_for_path(path, st):
     """ACL internes (accès, défaut) d'un chemin, sans suivre les liens."""
-    def get(name):
-        try:
-            return os.getxattr(path, name, follow_symlinks=False)
-        except OSError:
-            return None
-    raw_a = get(ACCESS_XATTR)
-    raw_d = get(DEFAULT_XATTR) if stat.S_ISDIR(st.st_mode) else None
+    raw_a = path_getxattr(path, ACCESS_XATTR)
+    raw_d = path_getxattr(path, DEFAULT_XATTR) if stat.S_ISDIR(st.st_mode) else None
     return (decode_acl(raw_a) if raw_a else base_from_mode(st.st_mode)), (decode_acl(raw_d) if raw_d else [])
 
 
 def acl_for_path(path, st):
-    def get(name):
-        try:
-            return os.getxattr(path, name, follow_symlinks=False)
-        except OSError:
-            return None
-    raw_a = get(ACCESS_XATTR)
-    raw_d = get(DEFAULT_XATTR) if stat.S_ISDIR(st.st_mode) else None
+    access, default = raw_acls_for_path(path, st)
     m = st.st_mode
     return {
         "owner": uid_name(st.st_uid) or str(st.st_uid),
         "group": gid_name(st.st_gid) or str(st.st_gid),
         "flags": ("s" if m & stat.S_ISUID else "-") + ("s" if m & stat.S_ISGID else "-") + ("t" if m & stat.S_ISVTX else "-"),
-        "access": acl_to_ui(decode_acl(raw_a) if raw_a else base_from_mode(m)),
-        "default": acl_to_ui(decode_acl(raw_d)) if raw_d else [],
+        "access": acl_to_ui(access),
+        "default": acl_to_ui(default) if default else [],
     }
 
 
@@ -1672,15 +1674,16 @@ def cmd_inspect(params):
     acl, acl_error = None, None
     try:
         acl = acl_for_path(path, st)
-    except PermError as e:
-        acl_error = str(e)
-    children = []
+    except (PermError, OSError) as e:
+        acl_error = getattr(e, "strerror", None) or str(e)
+    children, children_errors = [], []
+    children_total = 0
     limit = int(params.get("children_limit", 300))
     if stat.S_ISDIR(st.st_mode):
         try:
-            for de in sorted(os.scandir(path), key=lambda d: d.name)[:limit]:
-                if de.name == ".zfs":
-                    continue
+            entries = sorted((de for de in os.scandir(path) if de.name != ".zfs"), key=lambda d: d.name)
+            children_total = len(entries)
+            for de in entries[:limit]:
                 try:
                     cst = de.stat(follow_symlinks=False)
                     child = describe(de.path, cst)
@@ -1691,10 +1694,11 @@ def cmd_inspect(params):
                         child["nfs4_numeric_text"] = nfs4_render(cv, stat.S_ISDIR(cst.st_mode), numeric=True)
                         child["nfs4_deny"] = sum(1 for a in cv if a["type"] == NFS4_ACE_DENY)
                     children.append(child)
-                except (OSError, PermError):
-                    pass  # entrée enfant disparue ou illisible pendant le scan : ignorée
-        except OSError:
-            pass  # dossier racine illisible pour scandir : la liste enfants reste vide
+                except (OSError, PermError) as e:
+                    # entrée disparue ou illisible pendant le scan : signalée, pas cachée
+                    children_errors.append({"path": de.path, "error": getattr(e, "strerror", None) or str(e)})
+        except OSError as e:
+            children_errors.append({"path": path, "error": "lecture du dossier impossible : %s" % e.strerror})
     warnings = []
     acltype = norm_prop("acltype", props.get("acltype", {}).get("value"))
     xattr = props.get("xattr", {}).get("value")
@@ -1717,12 +1721,15 @@ def cmd_inspect(params):
     nfs4, nfs3 = None, None
     posix_fs = acltype == "posixacl"
     if stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode):
+        ra = rd = None
         try:
             ra, rd = raw_acls_for_path(path, st)
             nfs3 = nfs3_view(ra, rd, stat.S_ISDIR(st.st_mode), posix_fs, st.st_mode)
-        except PermError as e:
-            nfs3 = {"error": str(e)}
+        except (PermError, OSError) as e:
+            nfs3 = {"error": getattr(e, "strerror", None) or str(e)}
         try:
+            if ra is None:
+                raise PermError(nfs3["error"])   # ACL illisible : pas de vue NFSv4 inventée
             if not posix_fs:
                 raise _NoAcl()
             nfs4 = nfs4_view_for(ra, rd, stat.S_ISDIR(st.st_mode))
@@ -1745,7 +1752,9 @@ def cmd_inspect(params):
     return {
         "path": path, "dataset": target.dataset, "mountpoint": target.mountpoint,
         "props": props, "info": info, "acl": acl, "acl_error": acl_error,
-        "children": children, "warnings": warnings,
+        "children": children, "children_errors": children_errors,
+        "children_truncated": children_total > len(children) + len(children_errors),
+        "children_total": children_total, "warnings": warnings,
         "acl_mode": acl_mode_for(target.dataset), "nfs4_view": nfs4, "nfs3_view": nfs3,
     }
 
@@ -1767,13 +1776,15 @@ def cmd_audit(params):
         truncated = False
         check_flags = bool(params.get("check_flags", True))
         check_nfs4 = bool(params.get("check_nfs4", True))
+        errors = Plan(True)   # erreurs de lecture : comptées et listées, jamais remplacées par une valeur
+
 
         def add(kind, p):
             counts[kind] += 1
             if len(findings[kind]) < FINDING_LIMIT:
                 findings[kind].append(p)
 
-        for e in walk(target, dict(params, types="all")):
+        for e in walk(target, dict(params, types="all"), errors=errors.error):
             total += 1
             if total > max_entries:
                 truncated = True
@@ -1799,7 +1810,9 @@ def cmd_audit(params):
                 add("setuid", e.path)
             try:
                 x = os.listxattr(e.fd)
-            except OSError:
+            except OSError as err:
+                if err.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                    errors.error(e.path, err)
                 x = []
             if NTACL_XATTR in x:
                 add("ntacl", e.path)
@@ -1810,8 +1823,10 @@ def cmd_audit(params):
                 try:
                     acc = read_access(e.fd, st) if acltype == "posix" else base_from_mode(st.st_mode)
                     dfl = read_default(e.fd) if (e.is_dir and acltype == "posix") else []
-                except (OSError, PermError):
-                    acc, dfl = base_from_mode(st.st_mode), []
+                except (OSError, PermError) as err:
+                    errors.error(e.path, err)
+                    acc = None
+            if check_nfs4 and acc is not None:
                 view = nfs4_view(acc, dfl, e.is_dir)
                 if any(a["type"] == NFS4_ACE_DENY for a in view):
                     add("nfs4_deny", e.path)
@@ -1825,7 +1840,11 @@ def cmd_audit(params):
                        for a in (acc, dfl) for t, _p, i in a):
                     add("nfs4_unnamed_principal", e.path)
             if check_flags:
-                fl = get_fsflags_fd(e.fd)
+                try:
+                    fl = get_fsflags_fd(e.fd)
+                except OSError as err:
+                    errors.error(e.path, err)
+                    fl = None
                 if fl and fl & PROTECT_FLAGS:
                     add("immutable", e.path)
 
@@ -1857,6 +1876,7 @@ def cmd_audit(params):
         return {
             "path": target.path, "dataset": target.dataset, "acl_mode": acltype,
             "total": total, "files": files, "dirs": dirs, "truncated": truncated,
+            "errors": errors.errors, "error_count": errors.error_count,
             "counts": counts, "findings": findings, "nfs4": nfs4,
             "owners": top(owners, uid_name), "groups": top(groups, gid_name),
             "modes": [{"mode": k[:-1], "kind": "dossier" if k[-1] == "d" else "fichier", "count": v}
@@ -2421,10 +2441,7 @@ def reset_clear_ntacl(params, target, plan, backup):
     names = [NTACL_XATTR] + ([DOSATTRIB_XATTR] if params.get("dosattrib") else [])
 
     def apply(e):
-        try:
-            x = os.listxattr(e.fd)
-        except OSError:
-            return
+        x = os.listxattr(e.fd)   # une erreur est comptée par drive(), pas ignorée
         present = [n for n in names if n in x]
         if not present:
             return
@@ -2727,14 +2744,17 @@ INVALID_OPT_MSG = (" — une option invalide fait ignorer par exportfs cette lig
 DATASET_CHARS = re.compile(r"[A-Za-z0-9_.:\-]+(/[A-Za-z0-9_.:\- ]+)*")
 
 
-def exports_paths():
+def exports_paths(errors=None):
     main = os.environ.get("COCKPIT_ZFS_EXPORTS", "/etc/exports")
     d = os.environ.get("COCKPIT_ZFS_EXPORTS_D", "/etc/exports.d")
     files = [main]
     try:
         files += [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith(".exports")]
-    except OSError:
-        pass
+    except FileNotFoundError:
+        pass   # pas de /etc/exports.d : rien à lire
+    except OSError as e:
+        if errors is not None:
+            errors.append("%s illisible : %s" % (d, e.strerror))
     return files
 
 
@@ -2813,14 +2833,19 @@ def parse_exports_text(text, fname):
     return entries
 
 
-def read_exports():
+def read_exports(errors=None):
+    """Entrées de /etc/exports et /etc/exports.d. Un fichier absent est normal ; un fichier illisible est
+    ajouté à `errors` (sinon un export existant passerait inaperçu : doublons et conflits non détectés)."""
     out = []
-    for f in exports_paths():
+    for f in exports_paths(errors):
         try:
             with open(f, errors="surrogateescape") as fh:
                 out += parse_exports_text(fh.read(), f)
-        except OSError:
-            pass  # fichier exports illisible ou disparu pendant la lecture
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            if errors is not None:
+                errors.append("%s illisible : %s" % (f, e.strerror))
     return out
 
 
@@ -2955,7 +2980,8 @@ def _acl_counts(path):
 def cmd_nfs_datasets(params):
     """Compatibilité NFSv3 + NFSv4.1 de chaque dataset sous `dataset`."""
     rows = _list_datasets(params.get("dataset"))
-    exports = read_exports()
+    exports_errors = []
+    exports = read_exports(exports_errors)
     by_path = {}
     for e in exports:
         by_path.setdefault(e.get("realpath", e["path"]), []).append(e)
@@ -3103,7 +3129,7 @@ def cmd_nfs_datasets(params):
                        "summary": "NFSv3 + NFSv4.1 : prêt" if ok else
                        ("non exporté" if not r["exported"] else "à corriger")}
     return {"dataset": params.get("dataset"), "datasets": rows, "exports": exports,
-            "exports_files": exports_paths(),
+            "exports_files": exports_paths(), "exports_errors": exports_errors,
             "notes": [
                 "NFSv3 ne traverse pas les points de montage sans crossmnt / nohide : chaque dataset enfant doit être "
                 "exporté explicitement pour être monté directement en NFSv3.",
@@ -3370,7 +3396,11 @@ def cmd_nfs_sharenfs(params):
                 a["name"], a["path"]))
     preview = []
     if new_value not in ("off", "-", ""):
-        exports = read_exports()
+        exports_errors = []
+        exports = read_exports(exports_errors)
+        if exports_errors:
+            # détection des doublons impossible : on refuse plutôt que d'exporter deux fois
+            raise PermError("Exports existants illisibles, doublons non vérifiables : %s" % "; ".join(exports_errors))
         conflicts = []
         for a in affected:
             if not a["path"]:

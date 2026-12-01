@@ -126,6 +126,11 @@ export interface InspectResult {
 	acl: PosixAcl | null;
 	acl_error: string | null;
 	children: PathInfo[];
+	/** enfants illisibles pendant le scan (signalés au lieu d'être omis) */
+	children_errors?: { path: string; error: string }[];
+	/** plus d'enfants que children_limit : liste partielle */
+	children_truncated?: boolean;
+	children_total?: number;
 	warnings: string[];
 	acl_mode: 'posix' | 'off' | 'nfsv4';
 	nfs4_view: Nfs4View | null;
@@ -174,6 +179,8 @@ export interface NfsDatasetsResult {
 	datasets: NfsDataset[];
 	exports: ExportEntry[];
 	exports_files: string[];
+	/** fichiers d'export illisibles (doublons et conflits non vérifiables) */
+	exports_errors?: string[];
 	notes: string[];
 }
 
@@ -242,6 +249,9 @@ export interface AuditResult {
 	files: number;
 	dirs: number;
 	truncated: boolean;
+	/** objets illisibles pendant l'audit (non comptés dans les constats) */
+	errors?: { path: string; error: string }[];
+	error_count?: number;
 	counts: Record<string, number>;
 	findings: Record<string, string[]>;
 	owners: { id: number; name: string | null; count: number }[];

@@ -237,8 +237,11 @@ export interface BackupMeta {
 	created: number;
 	entries: number;
 	size: number;
-	/** running : opération en cours ou tuée sans nettoyage ; interrupted : arrêtée (signal, erreur) mais restaurable */
-	state?: 'running' | 'done' | 'interrupted';
+	/** running : opération en cours ou tuée sans nettoyage ; interrupted : arrêtée (signal, erreur) mais restaurable ;
+	 *  failed : la sauvegarde n'a plus pu être écrite (disque plein…), opération arrêtée, restaurable jusqu'au dernier objet */
+	state?: 'running' | 'done' | 'interrupted' | 'failed';
+	/** message de l'erreur d'écriture (state = failed) */
+	error?: string;
 }
 
 export interface AuditResult {

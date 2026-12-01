@@ -150,6 +150,11 @@ class PermError(Exception):
     pass
 
 
+class BackupFailed(PermError):
+    """La sauvegarde ne peut plus être écrite (disque plein, erreur d'E/S…). Fatal : on ne modifie
+    plus aucun objet dont l'état ne serait pas restaurable (drive() ne la traite pas par objet)."""
+
+
 class Interrupted(BaseException):
     """SIGTERM / SIGHUP / SIGINT reçu (page Cockpit fermée, session coupée…) : l'opération s'arrête
     proprement, la sauvegarde en cours est fermée et reste restaurable."""
@@ -1499,6 +1504,7 @@ class Backup:
         self.f = gzip.GzipFile(fileobj=self.raw, mode="wb")
         self.count = 0
         self.closed = False
+        self.failed = None    # OSError d'écriture du flux, le cas échéant
         self.meta = {
             "id": backup_id, "format": 2, "path": target.path, "dataset": target.dataset,
             "reason": reason, "created": int(time.time()), "entries": 0, "state": "running",
@@ -1516,23 +1522,40 @@ class Backup:
         os.replace(tmp, self.base + ".json")
 
     def record(self, e):
-        rec = snapshot_state(e.fd, e.st)
+        rec = snapshot_state(e.fd, e.st)   # une erreur de lecture de l'objet reste une erreur de l'objet
         rec["r"] = b64(os.fsencode(e.rel))
-        self.f.write((json.dumps(rec) + "\n").encode("ascii"))
-        self.f.flush()   # Z_SYNC_FLUSH + write : l'état est chez le noyau avant la modification
+        try:
+            self.f.write((json.dumps(rec) + "\n").encode("ascii"))
+            self.f.flush()   # Z_SYNC_FLUSH + write : l'état est chez le noyau avant la modification
+        except OSError as err:
+            # flux gzip peut-être coupé au milieu d'un enregistrement : rien de ce qui suivrait ne serait
+            # relisible, donc on arrête tout (les objets déjà sauvegardés restent restaurables)
+            self.failed = err
+            raise BackupFailed("Écriture de la sauvegarde %s impossible (%s) : opération arrêtée avant de "
+                               "modifier %s ; %d objet(s) déjà modifié(s), restaurables depuis cette sauvegarde"
+                               % (self.id, err.strerror or err, e.path, self.count))
         self.count += 1
 
     def close(self, interrupted=False):
         if self.closed:
             return self.meta
         self.closed = True
-        self.f.close()          # écrit la fin du flux gzip (ne ferme pas self.raw)
-        self.raw.flush()
-        os.fsync(self.raw.fileno())
-        self.raw.close()
+        err = self.failed
+        try:
+            self.f.close()          # écrit la fin du flux gzip (ne ferme pas self.raw)
+            self.raw.flush()
+            os.fsync(self.raw.fileno())
+        except OSError as e:
+            err = err or e          # flux incomplet : relu jusqu'au dernier enregistrement complet
+        finally:
+            self.raw.close()
         self.meta["entries"] = self.count
         self.meta["size"] = os.path.getsize(self.base + ".perm.jsonl.gz")
-        self.meta["state"] = "interrupted" if interrupted else "done"
+        if err is not None:
+            self.meta["state"] = "failed"
+            self.meta["error"] = err.strerror or str(err)
+        else:
+            self.meta["state"] = "interrupted" if interrupted else "done"
         self._write_meta()
         return self.meta
 
@@ -1971,6 +1994,8 @@ def drive(target, params, plan, backup, fn):
             plan.entry = e
             try:
                 fn(e)
+            except BackupFailed:
+                raise               # plus de sauvegarde possible : arrêt complet, pas une erreur d'objet
             except PermError as err:
                 plan.error(e.path, err)
             except OSError as err:

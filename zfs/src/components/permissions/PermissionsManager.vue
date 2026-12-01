@@ -183,6 +183,7 @@
 								{{ b.entries }}
 								<span v-if="b.state === 'interrupted'" class="text-warning">(opération interrompue)</span>
 								<span v-else-if="b.state === 'running'" class="text-warning">(en cours ou tuée)</span>
+								<span v-else-if="b.state === 'failed'" class="text-danger">(écriture interrompue : {{ b.error }})</span>
 							</td>
 							<td class="text-right">
 								<button class="text-danger text-xs" @click="removeBackup(b.id)">

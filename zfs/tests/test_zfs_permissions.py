@@ -560,6 +560,45 @@ class PermissionsTest(unittest.TestCase):
             ids.add(d["backup"]["id"])
         self.assertEqual(len(ids), 3)
 
+    def test_sauvegarde_impossible_arrete_tout(self):
+        # disque plein au 2e enregistrement : un seul objet modifié, aucun autre touché sans sauvegarde
+        import errno
+        import importlib.util
+        saved = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            spec = importlib.util.spec_from_file_location("zp_backup_fail", SCRIPT)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            real_init = mod.Backup.__init__
+
+            def init(b, *a, **kw):
+                real_init(b, *a, **kw)
+                real_write, calls = b.f.write, []
+
+                def write(data):
+                    calls.append(1)
+                    if len(calls) >= 2:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return real_write(data)
+                b.f.write = write
+            mod.Backup.__init__ = init
+            with self.assertRaises(mod.BackupFailed) as ctx:
+                mod.cmd_reset({"method": "unix-mode", "path": self.root, "file_mode": "0600",
+                               "dry_run": False, "backup": True})
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIn("No space left", str(ctx.exception))
+        files = ("a/f1", "a/x.sh", "b/f2")
+        changed = [f for f in files if self.mode(f) == 0o600]
+        self.assertEqual(len(changed), 1, changed)
+        b = self.ok("backups")["backups"]
+        self.assertEqual(len(b), 1)
+        self.assertEqual((b[0]["state"], b[0]["entries"]), ("failed", 1))
+        self.ok("reset", method="from-backup", path=self.root, backup_id=b[0]["id"], dry_run=False)
+        self.assertNotEqual(self.mode(changed[0]), 0o600)
+
     def test_apply_state_remet_immutable_si_echec(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("zfs_permissions", SCRIPT)

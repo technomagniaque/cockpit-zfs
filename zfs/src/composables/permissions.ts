@@ -351,16 +351,16 @@ export const nfsv4Support = () => permissionsCall<Nfs4NativeSupport & { idmap: I
 export const getMethods = () =>
 	permissionsCall<{ methods: Record<ResetMethod, string>; presets: Record<string, string> }>('methods');
 
-/** Snapshots directs d'un dataset (sources pour la restauration des permissions). */
+/** Snapshots directs d'un dataset (sources pour la restauration des permissions).
+ *  Une erreur de zfs list est levée (PermissionsError) : « aucun snapshot » ne doit pas cacher un échec. */
 export async function listDatasetSnapshots(dataset: string): Promise<string[]> {
-	if (!dataset || dataset.startsWith('-')) return [];
+	if (!dataset || dataset.startsWith('-')) throw new PermissionsError(`Nom de dataset invalide : ${dataset}`);
 	try {
 		const state = useSpawn(['zfs', 'list', '-H', '-t', 'snapshot', '-o', 'name', '-s', 'creation', '-d', '1', '--', dataset], { superuser: 'try' });
 		const out = (await state.promise()).stdout ?? '';
 		return out.split('\n').map((l: string) => l.trim()).filter(Boolean).reverse();
 	} catch (state) {
-		console.error(errorString(state));
-		return [];
+		throw new PermissionsError(`Liste des snapshots de ${dataset} illisible : ${errorString(state)}`);
 	}
 }
 

@@ -221,7 +221,12 @@ watch([opts, walk, backup, () => props.path], () => {
 }, { deep: true });
 
 async function refreshSources() {
-	snapshots.value = props.dataset ? await listDatasetSnapshots(props.dataset) : [];
+	try {
+		snapshots.value = props.dataset ? await listDatasetSnapshots(props.dataset) : [];
+	} catch (e: any) {
+		snapshots.value = [];
+		pushNotification(new Notification('Liste des snapshots illisible', e.message, 'error', 6000));
+	}
 	try {
 		backups.value = (await listBackups()).backups;
 	} catch (e: any) {

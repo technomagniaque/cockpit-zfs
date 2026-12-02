@@ -212,7 +212,7 @@
 						</select>
 					</div>
 					<button class="btn btn-secondary" :disabled="busy" @click="runPreset(true)">Simuler</button>
-					<button class="btn btn-primary" :disabled="busy || !presetPlan?.commands.length" @click="runPreset(false)">Appliquer</button>
+					<button class="btn btn-primary" :disabled="busy || !presetArmed" @click="runPreset(false)">Appliquer</button>
 				</div>
 				<div v-if="presetPlan" class="rounded border border-default p-2">
 					<div v-for="c in presetPlan.changes" :key="c.prop" class="font-mono text-default">
@@ -375,10 +375,17 @@ const presets: Record<string, string> = {
 };
 const preset = ref('posixacl-smb');
 const presetPlan = ref<Awaited<ReturnType<typeof applyPreset>> | null>(null);
+/** dataset de la dernière simulation : « Appliquer » n'agit que sur le plan simulé, pour ce dataset-là */
+const presetDataset = ref<string | null>(null);
+const presetArmed = computed(() => !!presetPlan.value?.dry_run && !!presetPlan.value.commands.length
+	&& presetDataset.value === state.value?.dataset);
 async function runPreset(dryRun: boolean) {
+	if (!dryRun && !presetArmed.value) return;
 	busy.value = true;
+	const dataset = state.value!.dataset;
 	try {
-		presetPlan.value = await applyPreset(state.value!.dataset, preset.value, dryRun);
+		presetPlan.value = await applyPreset(dataset, preset.value, dryRun);
+		presetDataset.value = dataset;
 		if (!dryRun) {
 			pushNotification(new Notification('Préréglage appliqué', presetPlan.value.commands.join('\n') || 'Aucun changement',
 				presetPlan.value.errors?.length ? 'warning' : 'success', 6000));
@@ -390,7 +397,7 @@ async function runPreset(dryRun: boolean) {
 		busy.value = false;
 	}
 }
-watch(preset, () => (presetPlan.value = null));
+watch([preset, () => state.value?.dataset], () => (presetPlan.value = null));
 
 watch(tab, (t) => {
 	if (t === 'backups') loadBackups();

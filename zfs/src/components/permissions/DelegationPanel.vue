@@ -18,8 +18,12 @@
 							<tr v-for="(row, i) in sec.rows" :key="i" class="border-t border-default">
 								<td class="py-1 w-48 text-default">{{ row.label }}</td>
 								<td class="font-mono text-default">{{ row.perms.join(', ') }}</td>
-								<td class="text-right w-20">
-									<button v-if="entry.dataset === dataset" class="text-danger text-xs" @click="revoke(sec.key, row)">retirer</button>
+								<td class="text-right w-48">
+									<button v-if="entry.dataset === dataset" class="text-danger text-xs" :disabled="busy"
+										:title="revokePending?.key === rowKey(sec.key, row) ? revokePending.command : ''"
+										@click="revoke(sec.key, row)">
+										{{ revokePending?.key === rowKey(sec.key, row) ? 'confirmer le retrait' : 'retirer' }}
+									</button>
 								</td>
 							</tr>
 						</tbody>
@@ -117,8 +121,14 @@ function togglePerm(p: string) {
 	if (i >= 0) form.perms.splice(i, 1); else form.perms.push(p);
 }
 
+/** retrait en attente de la 2e pression : clé de la ligne et commande exacte (simulation) */
+const revokePending = ref<{ key: string; command: string } | null>(null);
+const rowKey = (section: string, row: { kind: string; who: string; perms: string[] }) =>
+	`${section}|${row.kind}|${row.who}|${row.perms.join(',')}`;
+
 async function load() {
 	if (!props.dataset) return;
+	revokePending.value = null;
 	loading.value = true;
 	try {
 		const r = await getDelegation(props.dataset);
@@ -163,9 +173,19 @@ function sectionsOf(e: DelegationEntry) {
 
 async function revoke(section: SectionKey, row: Row) {
 	busy.value = true;
+	const key = rowKey(section, row);
+	const scope = section === 'local' ? 'local' : section === 'descendent' ? 'descendent' : 'both';
+	const params = { dataset: props.dataset, op: 'unallow' as const, kind: row.kind, who: row.who, scope: scope as 'local' | 'descendent' | 'both', perms: row.perms };
 	try {
-		const scope = section === 'local' ? 'local' : section === 'descendent' ? 'descendent' : 'both';
-		const r = await delegate({ dataset: props.dataset, op: 'unallow', kind: row.kind, who: row.who, scope, perms: row.perms, dry_run: false });
+		// 1re pression : simulation (commande exacte affichée) ; 2e pression sur la même ligne : retrait
+		if (revokePending.value?.key !== key) {
+			const sim = await delegate({ ...params, dry_run: true });
+			revokePending.value = { key, command: sim.command };
+			pushNotification(new Notification('Retrait de délégation', `Appuyez de nouveau pour exécuter : ${sim.command}`, 'info', 6000));
+			return;
+		}
+		revokePending.value = null;
+		const r = await delegate({ ...params, dry_run: false });
 		pushNotification(new Notification('Délégation retirée', r.command, 'success', 5000));
 		await load();
 	} catch (e: any) {

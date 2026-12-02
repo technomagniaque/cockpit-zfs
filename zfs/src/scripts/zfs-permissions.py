@@ -1205,11 +1205,13 @@ def acl_mode_for(dataset):
 
 # --------------------------------------------------------------------------- ouverture sûre
 
-def safe_open_child(dfd, name, want=None):
+def safe_open_child(dfd, name, want=None, st=None):
     """Ouvre `name` relatif à `dfd` sans suivre de lien ; seulement fichier régulier
     ou dossier ; vérifie que l'objet ouvert est celui vu par lstat.
+    `st` : lstat déjà fait par l'appelant (walk), réutilisé au lieu d'un 2e fstatat.
     Retourne (fd, fstat) ou lève OSError / PermError."""
-    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    if st is None:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
     if stat.S_ISLNK(st.st_mode):
         raise PermError("lien symbolique refusé : %s" % name)
     is_dir = stat.S_ISDIR(st.st_mode)
@@ -1436,7 +1438,7 @@ def walk(target, params, errors=None):
                 continue
             _race_hook(rel, root)
             try:
-                fd, fst = safe_open_child(dfd, name)
+                fd, fst = safe_open_child(dfd, name, st=lst)   # même vérification (dev, ino) après open
             except (OSError, PermError) as e:
                 err(path, e)
                 continue

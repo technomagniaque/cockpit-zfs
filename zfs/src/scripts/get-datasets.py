@@ -1,10 +1,110 @@
 #!/usr/bin/env python3
 import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning, message=".*ABCs.*collections.*")
-import datetime
 import json
+import os
 import subprocess
 import sys
+from datetime import datetime, timezone
+
+try:
+    import libzfs
+except Exception:
+    libzfs = None
+
+_CLI_ENV = dict(os.environ, LC_ALL="C", LANG="C")
+
+# Mirrors libzfs's parse_zfs_prop() for the properties the UI reads as "parsed".
+_INT_PROPS = {
+    'used', 'available', 'referenced', 'recordsize', 'copies', 'usedbysnapshots',
+    'usedbydataset', 'usedbychildren', 'usedbyrefreservation', 'written',
+    'logicalused', 'logicalreferenced', 'volsize', 'volblocksize',
+    'snapshot_count',
+}
+_BOOL_PROPS = {'atime', 'readonly', 'mounted'}
+_NULLABLE_ZERO_PROPS = {'quota', 'reservation', 'refquota', 'refreservation'}
+_UINT64_MAX = '18446744073709551615'
+_NULLABLE_MAX_PROPS = {'filesystem_limit', 'snapshot_limit', 'filesystem_count', 'snapshot_count'}
+
+
+def _parse_bool(raw):
+    s = str(raw).strip().lower()
+    if s in ('on', 'yes', 'true', '1'):
+        return True
+    if s in ('off', 'no', 'false', '0'):
+        return False
+    return raw
+
+
+def _parse(prop, raw):
+    if prop == 'creation':
+        try:
+            return str(datetime.fromtimestamp(int(raw), tz=timezone.utc))
+        except (ValueError, TypeError, OverflowError, OSError):
+            return raw
+    if prop in _BOOL_PROPS:
+        return _parse_bool(raw)
+    if prop in _NULLABLE_ZERO_PROPS:
+        if raw in ('0', 'none', '-'):
+            return None
+    elif prop in _NULLABLE_MAX_PROPS:
+        if raw in (_UINT64_MAX, 'none', '-'):
+            return None
+    elif prop not in _INT_PROPS:
+        return raw
+    try:
+        return int(raw)
+    except (ValueError, TypeError):
+        return None
+
+
+def _source(src):
+    if src == '-':
+        return 'NONE'
+    if src.startswith('inherited'):
+        return 'INHERITED'
+    return src.upper()
+
+
+def _zfs_get(parsable):
+    cmd = ['zfs', 'get', '-H', '-o', 'name,property,value,source', '-t', 'filesystem,volume', 'all']
+    if parsable:
+        cmd.insert(3, '-p')
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True, env=_CLI_ENV).stdout
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) == 4:
+            yield parts
+
+
+def datasets_from_cli():
+    """Build libzfs asdict()-shaped datasets from `zfs get` when python3-libzfs is unavailable."""
+    human = {(n, p): (v, s) for n, p, v, s in _zfs_get(False)}
+    by_name = {}
+    for name, prop, raw, _ in _zfs_get(True):
+        value, src = human.get((name, prop), (raw, '-'))
+        ds = by_name.setdefault(name, {'id': name, 'name': name, 'pool': name.split('/', 1)[0], 'properties': {}})
+        ds['properties'][prop] = {'value': value, 'rawvalue': raw, 'parsed': _parse(prop, raw), 'source': _source(src)}
+
+    for ds in by_name.values():
+        props = ds['properties']
+        ds['type'] = props.get('type', {}).get('value', '').upper()
+        ds['mountpoint'] = props.get('mountpoint', {}).get('value') if props.get('mounted', {}).get('value') == 'yes' else None
+        encryption = props.get('encryption', {}).get('value', 'off')
+        cockpit_enc = props.get('cockpit:encrypted', {}).get('value', '-')
+        if 'encryption' in props or 'cockpit:encrypted' in props:
+            root = props.get('encryptionroot', {}).get('value', '-')
+            ds['encrypted'] = (encryption not in ('off', '-')) or (_parse_bool(cockpit_enc) is True)
+            ds['encryption_root'] = None if root in ('', '-') else root
+            ds['key_loaded'] = props.get('keystatus', {}).get('value') == 'available'
+
+    def build(name):
+        ds = dict(by_name[name])
+        prefix = name + '/'
+        ds['children'] = [build(c) for c in by_name if c.startswith(prefix) and '/' not in c[len(prefix):]]
+        return ds
+
+    return [build(name) for name in by_name]
 
 
 def basic_typed_children(children):
@@ -17,171 +117,19 @@ def basic_typed_children(children):
     return children
 
 
-def _parse_int(val, default=0):
+def _run_cli_fallback():
     try:
-        return int(val)
-    except (ValueError, TypeError):
-        return default
-
-
-def _parse_bool(val, default=False):
-    if isinstance(val, bool):
-        return val
-    s = str(val).strip().lower()
-    if s in ("on", "yes", "true", "1"):
-        return True
-    if s in ("off", "no", "false", "0"):
-        return False
-    return default
-
-
-# Propriétés lues par le repli CLI ; toutes existent dans OpenZFS 2.x pour les
-# systèmes de fichiers et les volumes (`-` quand elles ne s'appliquent pas).
-_FALLBACK_PROPS = [
-    "name", "type", "guid", "creation", "atime", "casesensitivity",
-    "compression", "dedup", "dnodesize", "encryption", "encryptionroot",
-    "keystatus", "logbias", "mlslabel", "mountpoint", "mounted",
-    "quota", "readonly", "recordsize", "refquota", "available", "used",
-    "usedbychildren", "usedbydataset", "usedbyrefreservation",
-    "usedbysnapshots", "volblocksize", "volsize", "sync", "xattr", "acltype",
-    "canmount", "aclinherit", "checksum", "refreservation", "snapshot_count",
-]
-
-# Propriétés dont libzfs expose `parsed` sous forme d'entier (octets ou compteur).
-_INT_PROPS = {
-    "quota", "refquota", "available", "used", "usedbychildren", "usedbydataset",
-    "usedbyrefreservation", "usedbysnapshots", "volblocksize", "volsize",
-    "recordsize", "refreservation", "snapshot_count",
-}
-# Propriétés on/off ou yes/no dont libzfs expose `parsed` sous forme de booléen.
-_BOOL_PROPS = {"atime", "readonly", "mounted"}
-
-
-def _zfs_list_rows(props, raw):
-    """`zfs list -H[p]o` → {nom: {propriété: valeur}} ; None si la commande échoue."""
-    flags = "-Hpo" if raw else "-Ho"
-    res = subprocess.run(
-        ["zfs", "list", flags, ",".join(props), "-t", "filesystem,volume"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-    )
-    if res.returncode != 0:
-        print(f"Warning: zfs list {flags} failed: {res.stderr.strip()}", file=sys.stderr)
-        return None
-    rows = {}
-    order = []
-    for line in res.stdout.splitlines():
-        if not line:
-            continue
-        cols = line.split("\t")
-        if len(cols) != len(props):
-            print(f"Warning: zfs list: unexpected line: {line!r}", file=sys.stderr)
-            continue
-        row = dict(zip(props, cols))
-        rows[row["name"]] = row
-        order.append(row["name"])
-    return rows, order
-
-
-def _creation_parsed(raw):
-    """Même rendu que str(datetime) de libzfs (heure locale)."""
-    try:
-        return str(datetime.datetime.fromtimestamp(int(raw)))
-    except (ValueError, TypeError, OverflowError, OSError):
-        return raw
-
-
-def _prop(name, raw, value):
-    if name in _INT_PROPS:
-        default = 131072 if name == "recordsize" else 0
-        parsed = _parse_int(raw, default)
-    elif name in _BOOL_PROPS:
-        parsed = _parse_bool(raw, name == "atime")
-    elif name == "creation":
-        parsed = _creation_parsed(raw)
-    else:
-        parsed = raw
-    return {"parsed": parsed, "rawvalue": raw, "value": value}
-
-
-def _datasets_from_zfs_list():
-    """Repli CLI (`zfs list` / `zfs get`) lorsque python3-libzfs est absent (Debian 13 Trixie).
-
-    Produit la même forme que libzfs : une liste PLATE de tous les systèmes de
-    fichiers et volumes (`zfs.datasets` parcourt aussi les descendants), chacun
-    avec ses enfants directs dans `children`. `value` est la valeur lisible
-    (`zfs list -Ho` : 128K, none, date…), `rawvalue` la valeur brute (`-Hpo`),
-    `parsed` la valeur typée (entier, booléen).
-    """
-    try:
-        props = _FALLBACK_PROPS
-        raw_res = _zfs_list_rows(props, raw=True)
-        if raw_res is None:
-            return []
-        raw_rows, order = raw_res
-        fmt_res = _zfs_list_rows(props, raw=False)
-        fmt_rows = fmt_res[0] if fmt_res is not None else {}
-
-        custom_map = {}
-        res_custom = subprocess.run(
-            ["zfs", "get", "-Hpo", "name,value", "cockpit:encrypted", "-t", "filesystem,volume"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-        )
-        if res_custom.returncode == 0:
-            for cline in res_custom.stdout.strip().splitlines():
-                parts = cline.split("\t", 1)
-                if len(parts) == 2:
-                    custom_map[parts[0]] = parts[1]
-        else:
-            print(f"Warning: zfs get cockpit:encrypted failed: {res_custom.stderr.strip()}", file=sys.stderr)
-
-        by_name = {}
-        flat = []
-        for name in order:
-            row = raw_rows[name]
-            fmt = fmt_rows.get(name, row)
-            pool_name = name.split("/", 1)[0]
-            enc_val = row["encryption"]
-            cockpit_enc = custom_map.get(name, "-")
-            is_encrypted = (enc_val not in ("off", "-")) or _parse_bool(cockpit_enc, False)
-
-            properties = {}
-            for prop in props:
-                if prop in ("name", "type"):
-                    continue
-                properties[prop] = _prop(prop, row[prop], fmt.get(prop, row[prop]))
-            # alias historiques attendus par certains écrans
-            properties["Quota"] = properties["quota"]
-            properties["Refquota"] = properties["refquota"]
-            properties["cockpit:encrypted"] = {"parsed": cockpit_enc, "rawvalue": cockpit_enc, "value": cockpit_enc}
-
-            ds = {
-                "name": name,
-                "pool": pool_name,
-                "type": row["type"].upper(),
-                "id": name,
-                "mountpoint": row["mountpoint"],
-                "encrypted": is_encrypted,
-                "key_loaded": row["keystatus"] == "available",
-                "children": [],
-                "properties": properties,
-            }
-            by_name[name] = ds
-            flat.append(ds)
-            if "/" in name:
-                parent = by_name.get(name.rsplit("/", 1)[0])
-                if parent is not None:
-                    parent["children"].append(ds)
-        return flat
+        z_datasets = [d for d in datasets_from_cli() if d.get('type') in ('FILESYSTEM', 'VOLUME')]
     except Exception as e:
-        print(f"Warning: fallback zfs list failed: {e}", file=sys.stderr)
-        return []
+        print(f"Warning: zfs CLI fallback failed: {e}", file=sys.stderr)
+        print(json.dumps({"error": str(e)}))
+        return
+    print(json.dumps(z_datasets, indent=4))
 
 
 def main():
-    try:
-        import libzfs
-    except ImportError:
-        print(json.dumps(_datasets_from_zfs_list(), indent=4))
+    if libzfs is None:
+        _run_cli_fallback()
         return
 
     try:
@@ -206,8 +154,9 @@ def main():
                     continue
 
         print(json.dumps(z_datasets, indent=4))
-    except Exception:
-        print(json.dumps(_datasets_from_zfs_list(), indent=4))
+    except Exception as e:
+        print(f"Warning: libzfs failed ({e}), falling back to zfs CLI", file=sys.stderr)
+        _run_cli_fallback()
 
 
 if __name__ == '__main__':

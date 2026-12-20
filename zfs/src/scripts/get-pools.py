@@ -33,7 +33,6 @@ def get_logger(name: str, file_basename: str, app_name: str = "cockpit-zfs") -> 
             if base:
                 yield os.path.join(base, app_name, "logs", file_basename)
         yield os.path.join(os.path.expanduser("~/.local/state"), app_name, "logs", file_basename)
-        yield os.path.join("/tmp", app_name, file_basename)
 
     fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(name)s - %(message)s")
     for path in _candidates():
@@ -48,10 +47,10 @@ def get_logger(name: str, file_basename: str, app_name: str = "cockpit-zfs") -> 
             pass
 
     # 3) Fallback stdout
-    sh = logging.StreamHandler(sys.stdout)
+    sh = logging.StreamHandler(sys.stderr)
     sh.setFormatter(fmt)
     logger.addHandler(sh)
-    logger.warning("No syslog/file target available; logging to stdout.")
+    logger.warning("No syslog/file target available; logging to stderr.")
     return logger
 # --- end inline logger ---
 
@@ -66,10 +65,16 @@ _CLI_ENV = dict(os.environ, LC_ALL="C", LANG="C")
 _EMPTY_GROUPS = ("data", "cache", "dedup", "log", "spare", "special")
 _SECTION_MAP = {"logs": "log", "log": "log", "cache": "cache", "spares": "spare", "spare": "spare",
                 "special": "special", "dedup": "dedup"}
+_POOL_NAME_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_.:-]*\Z")
 _VDEV_RE = re.compile(r"^(mirror|raidz[0-3]?|draid[0-3]?(?::[^-\s]+)?|replacing|spare|indirect)(?:-\d+)?$")
 _HDR_RE = re.compile(r"^\s*(pool|id|state|status|action|see|scan|remove|checkpoint|compatibility|config|errors):(?:\s(.*))?$")
 _SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)([BKMGTPEZ]?)$")
 _UNITS = {"": 1, "B": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50, "E": 1 << 60, "Z": 1 << 70}
+
+
+def _validate_pool_name(pool_name):
+    if not isinstance(pool_name, str) or not _POOL_NAME_RE.fullmatch(pool_name):
+        raise ValueError(f"Invalid pool name: {pool_name!r}")
 
 
 def _size_to_bytes(text):
@@ -299,38 +304,121 @@ def parse_config_vdevs(pool_name, config_lines):
 
 
 def _zpool_status_cli(pool_name):
-    """Sortie de `zpool status -P -p` (anglais forcé), ou None si la commande échoue."""
+    """Sortie de `zpool status -P -p` (anglais forcé) ; lève RuntimeError si la commande échoue."""
+    _validate_pool_name(pool_name)
     res = subprocess.run(
         ["zpool", "status", "-P", "-p", "--", pool_name],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=_CLI_ENV,
     )
     if res.returncode != 0:
         logger.error(f"zpool status {pool_name} failed: {res.stderr.strip()}")
-        return None
+        raise RuntimeError(res.stderr.strip() or "zpool status failed")
     return res.stdout
 
 
 def _parse_vdevs_from_status(pool_name, text=None):
-    """VDevs d'un pool à partir de `zpool status` (gardé pour compatibilité)."""
+    """VDevs d'un pool à partir de `zpool status` (autonome pour tests AST et repli CLI)."""
     try:
         if text is None:
-            text = _zpool_status_cli(pool_name)
-        if not text:
-            return {g: [] for g in _EMPTY_GROUPS}
-        return parse_config_vdevs(pool_name, split_status_sections(text).get("config", []))
+            if not isinstance(pool_name, str) or not pool_name or pool_name.startswith("-"):
+                raise ValueError(f"Invalid pool name: {pool_name!r}")
+            run_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "universal_newlines": True}
+            cli_env = globals().get("_CLI_ENV")
+            if cli_env is not None:
+                run_kwargs["env"] = cli_env
+            res = subprocess.run(["zpool", "status", "-P", "-p", "--", pool_name], **run_kwargs)
+            if res.returncode != 0:
+                logger.error(f"zpool status {pool_name} failed: {res.stderr.strip()}")
+                raise RuntimeError(res.stderr.strip() or "zpool status failed")
+            text = res.stdout
+
+        parser = globals().get("parse_config_vdevs")
+        splitter = globals().get("split_status_sections")
+        if parser is not None and splitter is not None:
+            return parser(pool_name, splitter(text).get("config", []))
+
+        # Chemin autonome (ex. test AST isolé ne chargeant que cette fonction)
+        groups = {"data": [], "cache": [], "dedup": [], "log": [], "spare": [], "special": []}
+        section_map = {
+            "cache": "cache", "log": "log", "logs": "log", "dedup": "dedup",
+            "spare": "spare", "spares": "spare", "special": "special",
+        }
+        in_config = False
+        current_section = "data"
+        pool_line_seen = False
+        vdev_stack = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("config:"):
+                in_config = True
+                continue
+            if not in_config:
+                continue
+            if stripped.startswith("errors:"):
+                break
+            if not stripped or stripped.startswith("NAME"):
+                continue
+            parts = stripped.split()
+            raw_name = parts[0]
+            if raw_name in section_map and len(parts) == 1:
+                current_section = section_map[raw_name]
+                vdev_stack = []
+                continue
+            if raw_name == pool_name and not pool_line_seen:
+                pool_line_seen = True
+                vdev_stack = []
+                continue
+            indent = len(line.expandtabs(8)) - len(line.expandtabs(8).lstrip())
+            while vdev_stack and indent <= vdev_stack[-1][0]:
+                vdev_stack.pop()
+            status = parts[1] if len(parts) > 1 else "ONLINE"
+            read_err = parts[2] if len(parts) > 2 else "0"
+            write_err = parts[3] if len(parts) > 3 else "0"
+            cksum_err = parts[4] if len(parts) > 4 else "0"
+            is_vdev_type = any(raw_name.startswith(p) for p in ("mirror", "raidz", "draid", "replacing", "spare", "indirect"))
+            if not is_vdev_type:
+                if raw_name.startswith("/dev/"):
+                    disk_path = raw_name
+                else:
+                    disk_path = next(
+                        (pfx + raw_name for pfx in ("/dev/disk/by-path/", "/dev/disk/by-vdev/", "/dev/disk/by-id/", "/dev/")
+                         if os.path.exists(pfx + raw_name)),
+                        f"/dev/{raw_name}",
+                    )
+                name = os.path.basename(raw_name)
+                vtype = "disk"
+            else:
+                disk_path = None
+                name = raw_name
+                vtype = raw_name.rsplit("-", 1)[0] if "-" in raw_name else raw_name
+            entry = {
+                "name": name,
+                "type": vtype,
+                "path": disk_path,
+                "status": status,
+                "guid": "",
+                "stats": {
+                    "read_errors": int(read_err) if read_err.isdigit() else 0,
+                    "write_errors": int(write_err) if write_err.isdigit() else 0,
+                    "checksum_errors": int(cksum_err) if cksum_err.isdigit() else 0,
+                },
+                "children": [],
+            }
+            if vdev_stack:
+                vdev_stack[-1][1]["children"].append(entry)
+            else:
+                groups[current_section].append(entry)
+            if is_vdev_type:
+                vdev_stack.append((indent, entry))
+        return groups
     except Exception as e:
         logger.error(f"Failed to parse vdevs from zpool status: {e}")
-        return {g: [] for g in _EMPTY_GROUPS}
+        raise
 
 
 def pool_status_cli(pool_name, health):
     """status_code, status_detail, error_count, scan et groupes d'un pool, en un seul `zpool status`."""
     text = _zpool_status_cli(pool_name)
-    if text is None:
-        return {
-            "status_code": "UNKNOWN", "status_detail": "zpool status a échoué (voir le journal getpools.log)",
-            "error_count": 0, "scan": _empty_scan(), "groups": {g: [] for g in _EMPTY_GROUPS},
-        }
     sections = split_status_sections(text)
     code, detail = status_code_from_sections(sections, health)
     return {
@@ -359,6 +447,7 @@ def _parse_int_cli(val, default=0):
 
 
 def _pool_extra_props_cli(pool_name):
+    _validate_pool_name(pool_name)
     out = {}
     res = subprocess.run(
         ["zpool", "get", "-Hp", "autoexpand,autoreplace,autotrim,delegation,listsnapshots,readonly,failmode,altroot,ashift,comment", "--", pool_name],
@@ -373,8 +462,9 @@ def _pool_extra_props_cli(pool_name):
 
 
 def _pool_root_dataset_cli(pool_name):
+    _validate_pool_name(pool_name)
     res = subprocess.run(
-        ["zfs", "get", "-Hp", "recordsize,compression,dedup,refreservation,available,used", "--", pool_name],
+        ["zfs", "get", "-Hp", "recordsize,compression,dedup,refreservation,usedbyrefreservation,available,used", "--", pool_name],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=_CLI_ENV
     )
     if res.returncode != 0:
@@ -400,6 +490,7 @@ def _pool_root_dataset_cli(pool_name):
             "compression": {"parsed": comp_val if comp_val != "off" else False, "value": comp_val},
             "dedup": {"parsed": dedup_val, "value": dedup_val},
             "refreservation": {"parsed": _parse_int_cli(props.get("refreservation"), 0), "value": props.get("refreservation", "0")},
+            "usedbyrefreservation": {"parsed": _parse_int_cli(props.get("usedbyrefreservation"), 0), "value": props.get("usedbyrefreservation", "0")},
             "available": {"parsed": _parse_int_cli(props.get("available"), 0), "value": props.get("available", "0")},
             "used": {"parsed": _parse_int_cli(props.get("used"), 0), "value": props.get("used", "0")},
         },
@@ -411,13 +502,19 @@ def _pools_from_zpool_list_min():
     """Permission-friendly fallback when libzfs /dev/zfs is blocked."""
     try:
         # -H (scripted) -p (parsable numbers) -o selected fields
+        run_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "universal_newlines": True}
+        cli_env = globals().get("_CLI_ENV")
+        if cli_env is not None:
+            run_kwargs["env"] = cli_env
         res = subprocess.run(
             ["zpool", "list", "-Hpo", "name,size,allocated,capacity,free,health,guid"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=_CLI_ENV
+            **run_kwargs,
         )
         if res.returncode != 0:
+            if not res.stdout.strip() and res.stderr.strip().lower() in ("no pools available", "no pools available."):
+                return []
             logger.error(f"zpool list failed: {res.stderr.strip()}")
-            return []
+            raise RuntimeError(res.stderr.strip() or "zpool list failed")
 
         pools = []
         for line in res.stdout.strip().splitlines():
@@ -454,7 +551,7 @@ def _pools_from_zpool_list_min():
         return pools
     except Exception as e:
         logger.error(f"Fallback zpool parse failed: {e}")
-        return []
+        raise
 
 def basic_typed_children(children):
     try:
@@ -512,7 +609,7 @@ def main():
             print(json.dumps(_pools_from_zpool_list_min(), indent=4))
     except Exception as e:
         logger.error(f"Exception in main: {e}")
-        print("[]")
+        print(json.dumps({"error": str(e)}))
 
 if __name__ == "__main__":
     main()

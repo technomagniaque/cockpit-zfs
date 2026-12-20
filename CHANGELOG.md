@@ -1,3 +1,3 @@
-## zfs module 1.2.33-1
+## zfs module 1.4.1-1
 
-* Fixes some disk data display issues, adds replace disk for removed disks, fixes some notification rendering bugs
+* Improved security and input validation, fixed NVMe disk detection and pool management issues, optimized bulk snapshot deletion, improved snapshot transfer reliability, added ZFS CLI fallbacks when python3-libzfs is unavailable, and resolved packaging and UI issues.

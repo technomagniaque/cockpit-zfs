@@ -1,18 +1,35 @@
 #!/usr/bin/env python3
 import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning, message=".*ABCs.*collections.*")
-import datetime
 import json
 import os
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 from typing import Optional
 
 try:
     import libzfs
-except ImportError:
+except Exception:
     libzfs = None
+
+# Noms de pool / dataset acceptés ; jamais « - » en tête, jamais `.` ou `..`, jamais d'espace ni saut de ligne.
+DATASET_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_.:-]*(?:/[A-Za-z0-9_.:-]+)*\Z")
+_CLI_ENV = dict(os.environ, LC_ALL="C", LANG="C")
+_SNAP_COLS = "name,guid,creation,referenced,used,clones"
+
+
+class SnapshotListError(RuntimeError):
+    pass
+
+
+def _valid_name(name):
+    return (
+        isinstance(name, str)
+        and bool(DATASET_RE.fullmatch(name))
+        and not any(part in (".", "..") for part in name.split("/"))
+    )
 
 
 def basic_typed_children(children):
@@ -80,113 +97,89 @@ def _safe_snapshot_dict(snap):
     }
 
 
-# Noms de pool / dataset acceptés (comme DATASET_CHARS de zfs-permissions.py) ; jamais « - » en tête.
-DATASET_CHARS = re.compile(r"[A-Za-z0-9_.:\-]+(/[A-Za-z0-9_.:\- ]+)*")
-_CLI_ENV = dict(os.environ, LC_ALL="C", LANG="C")
-_SNAP_PROPS = ["name", "guid", "creation", "referenced", "used", "clones"]
+def _zfs_list(args):
+    out = subprocess.run(
+        ["zfs", "list", "-H"] + args,
+        capture_output=True, text=True, check=True, env=_CLI_ENV,
+    ).stdout
+    return [line.split("\t") for line in out.splitlines() if line]
 
 
-class SnapshotListError(RuntimeError):
-    pass
-
-
-def _valid_name(name):
-    return bool(name) and not name.startswith("-") and bool(DATASET_CHARS.fullmatch(name))
-
-
-def _creation_parsed(raw):
-    """Même rendu que str(datetime) de libzfs (heure locale)."""
+def _parse_int_or_raw(value):
     try:
-        return str(datetime.datetime.fromtimestamp(int(raw)))
-    except (ValueError, TypeError, OverflowError, OSError):
-        return raw
+        return int(value)
+    except (ValueError, TypeError):
+        return value
 
 
-def _zfs_list(flags, props, extra):
-    cmd = ["zfs", "list", flags, ",".join(props)] + extra
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=_CLI_ENV)
-    if res.returncode != 0:
-        raise SnapshotListError(f"{' '.join(cmd[:4])} a échoué : {res.stderr.strip()}")
-    rows = {}
-    for line in res.stdout.splitlines():
-        if not line:
-            continue
-        cols = line.split("\t")
-        if len(cols) != len(props):
-            print(f"Warning: zfs list: ligne inattendue : {line!r}", file=sys.stderr)
-            continue
-        rows[cols[0]] = dict(zip(props, cols))
-    return rows
-
-
-def _snapshots_from_zfs_list(filter_dataset: Optional[str] = None, filter_pool: Optional[str] = None) -> str:
+def snapshots_from_cli(dataset_filter=None, filter_dataset: Optional[str] = None, filter_pool: Optional[str] = None):
     """Repli CLI (`zfs list -t snapshot`) lorsque python3-libzfs est absent (Debian 13 Trixie).
 
-    Même forme que libzfs : `value` lisible (1.2G, date), `rawvalue` brut (octets, epoch),
-    `parsed` typé (octets ; str(datetime) pour creation). Une erreur de `zfs list` est écrite
-    sur stderr et fait sortir le script en erreur (le front l'affiche dans la console).
+    Valide les noms de pool/dataset, place `--` avant les cibles, trie par `createtxg`
+    et lit aussi les clones. Les erreurs de `zfs list` remontent pour préserver l'inventaire.
     """
     for n in (filter_dataset, filter_pool):
         if n is not None and not _valid_name(n):
             raise SnapshotListError(f"nom de dataset ou de pool invalide : {n!r}")
+
     target = []
     if filter_dataset:
         target = ["--", filter_dataset]
     elif filter_pool:
         target = ["-r", "--", filter_pool]
 
-    z_datasets = {}
-    for name in _zfs_list("-Hpo", ["name"], ["-t", "filesystem,volume"] + target):
-        z_datasets[name] = []
+    datasets = [r[0] for r in _zfs_list(["-o", "name", "-t", "filesystem,volume"] + target)]
+    if dataset_filter is not None:
+        z_datasets = {d: [] for d in datasets if dataset_filter(d)}
+    elif filter_dataset:
+        z_datasets = {d: [] for d in datasets if d == filter_dataset}
+    elif filter_pool:
+        z_datasets = {d: [] for d in datasets if d.split("/", 1)[0] == filter_pool}
+    else:
+        z_datasets = {d: [] for d in datasets}
+
+    if not z_datasets:
+        return z_datasets
 
     snap_target = ["-r", "-d", "1", "--", filter_dataset] if filter_dataset else target
-    raw = _zfs_list("-Hpo", _SNAP_PROPS, ["-t", "snapshot"] + snap_target)
-    human = _zfs_list("-Ho", _SNAP_PROPS, ["-t", "snapshot"] + snap_target)
-
-    for name, row in raw.items():
-        if "@" not in name:
+    human = {r[0]: r for r in _zfs_list(["-o", _SNAP_COLS, "-t", "snapshot", "-s", "createtxg"] + snap_target)}
+    for raw in _zfs_list(["-p", "-o", _SNAP_COLS, "-t", "snapshot", "-s", "createtxg"] + snap_target):
+        if len(raw) < 5 or "@" not in raw[0]:
             continue
-        hrow = human.get(name, row)
+        name, guid, creation, referenced, used = raw[:5]
+        clones_raw = raw[5] if len(raw) > 5 else "-"
         dataset, snap_name = name.split("@", 1)
-        if filter_dataset and dataset != filter_dataset:
+        if dataset not in z_datasets:
             continue
-        pool = dataset.split("/", 1)[0] if dataset else ""
-        if filter_pool and pool != filter_pool:
-            continue
-        clones_raw = row["clones"]
+        hv = human.get(name, raw)
+        try:
+            created = str(datetime.fromtimestamp(int(creation), tz=timezone.utc))
+        except (ValueError, TypeError, OverflowError, OSError):
+            created = creation
         clones_list = [] if clones_raw in ("-", "") else [c for c in clones_raw.split(",") if c]
-
-        def size(prop):
-            try:
-                parsed = int(row[prop])
-            except ValueError:
-                parsed = 0
-            return {"value": hrow[prop], "rawvalue": row[prop], "parsed": parsed}
-
-        z_datasets.setdefault(dataset, []).append({
+        z_datasets[dataset].append({
             "name": name,
-            "id": row["guid"] or name,
+            "id": guid or name,
             "snapshot_name": snap_name,
             "dataset": dataset,
-            "pool": pool,
+            "pool": dataset.split("/", 1)[0],
             "mountpoint": "",
             "type": "snapshot",
             "properties": {
-                "guid": {"value": row["guid"], "rawvalue": row["guid"], "parsed": row["guid"]},
-                "creation": {"value": hrow["creation"], "rawvalue": row["creation"],
-                             "parsed": _creation_parsed(row["creation"])},
-                "referenced": size("referenced"),
-                "used": size("used"),
+                "guid": {"value": guid, "rawvalue": guid, "parsed": guid},
+                "creation": {"value": hv[2], "rawvalue": creation, "parsed": created},
+                "referenced": {"value": hv[3], "rawvalue": referenced, "parsed": _parse_int_or_raw(referenced)},
+                "used": {"value": hv[4], "rawvalue": used, "parsed": _parse_int_or_raw(used)},
                 "clones": {"parsed": clones_list, "value": clones_raw},
             },
             "holds": {},
         })
-    return json.dumps(z_datasets, indent=4)
+    return z_datasets
 
 
 def get_all_snapshots():
     if libzfs is None:
-        return _snapshots_from_zfs_list()
+        return json.dumps(snapshots_from_cli(), indent=4)
     try:
         with libzfs.ZFS() as zfs:
             z_datasets = {}
@@ -204,12 +197,14 @@ def get_all_snapshots():
                 z_datasets[d.name] = snaps
         return json.dumps(z_datasets, indent=4)
     except Exception:
-        return _snapshots_from_zfs_list()
+        return json.dumps(snapshots_from_cli(), indent=4)
 
 
 def get_snapshots_by_dataset(dataset_name):
+    if not _valid_name(dataset_name):
+        raise SnapshotListError(f"nom de dataset ou de pool invalide : {dataset_name!r}")
     if libzfs is None:
-        return _snapshots_from_zfs_list(filter_dataset=dataset_name)
+        return json.dumps(snapshots_from_cli(filter_dataset=dataset_name), indent=4)
     try:
         with libzfs.ZFS() as zfs:
             z_datasets = {}
@@ -229,12 +224,14 @@ def get_snapshots_by_dataset(dataset_name):
             z_datasets[d.name] = snaps
         return json.dumps(z_datasets, indent=4)
     except Exception:
-        return _snapshots_from_zfs_list(filter_dataset=dataset_name)
+        return json.dumps(snapshots_from_cli(filter_dataset=dataset_name), indent=4)
 
 
 def get_snapshots_by_pool(pool_name):
+    if not _valid_name(pool_name):
+        raise SnapshotListError(f"nom de dataset ou de pool invalide : {pool_name!r}")
     if libzfs is None:
-        return _snapshots_from_zfs_list(filter_pool=pool_name)
+        return json.dumps(snapshots_from_cli(filter_pool=pool_name), indent=4)
     try:
         with libzfs.ZFS() as zfs:
             z_datasets = {}
@@ -252,7 +249,7 @@ def get_snapshots_by_pool(pool_name):
                     z_datasets[d.name] = snaps
         return json.dumps(z_datasets, indent=4)
     except Exception:
-        return _snapshots_from_zfs_list(filter_pool=pool_name)
+        return json.dumps(snapshots_from_cli(filter_pool=pool_name), indent=4)
 
 
 def main():
@@ -261,30 +258,29 @@ def main():
         return
 
     command = sys.argv[1]
-    snapshots = None
 
     try:
-        snapshots = _dispatch(command)
+        if command == "all":
+            snapshots = get_all_snapshots()
+        elif command.startswith("dataset:"):
+            dataset_name = command.split(":", 1)[1]
+            snapshots = get_snapshots_by_dataset(dataset_name)
+        elif command.startswith("pool:"):
+            pool_name = command.split(":", 1)[1]
+            snapshots = get_snapshots_by_pool(pool_name)
+        else:
+            print("Invalid command. Use 'all', 'dataset:<name>', or 'pool:<name>'.")
+            return
     except SnapshotListError as e:
         print(f"get-snapshots: {e}", file=sys.stderr)
         sys.exit(1)
+    except Exception as e:
+        print(f"Warning: zfs CLI fallback failed: {e}", file=sys.stderr)
+        print(json.dumps({"error": str(e)}))
+        return
+
     if snapshots:
         print(snapshots)
-
-
-def _dispatch(command):
-    snapshots = None
-    if command == 'all':
-        snapshots = get_all_snapshots()
-    elif command.startswith('dataset:'):
-        dataset_name = command.split(':', 1)[1]
-        snapshots = get_snapshots_by_dataset(dataset_name)
-    elif command.startswith('pool:'):
-        pool_name = command.split(':', 1)[1]
-        snapshots = get_snapshots_by_pool(pool_name)
-    else:
-        raise SnapshotListError("commande invalide : 'all', 'dataset:<nom>' ou 'pool:<nom>'")
-    return snapshots
 
 
 if __name__ == '__main__':
